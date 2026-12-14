@@ -1,0 +1,118 @@
+"""Painel lateral de ingestão de NFC-e (QR Code, câmera, URL SEFAZ-RS e notas de exemplo)."""
+
+from __future__ import annotations
+
+from typing import List
+
+import streamlit as st
+
+from src.ai.categorizer import CategorizadorProdutos, ResultadoIngestaoNota
+from src.ingestion.qr_reader import ler_qr_code_bytes
+from src.ingestion.sample_receipts import obter_mapa_notas_exemplo, obter_notas_exemplo
+from src.ingestion.sefaz_scraper import SefazScrapingError, extrair_nota_da_url
+
+
+def _exibir_feedback_ingestao(resultados: List[ResultadoIngestaoNota]) -> None:
+    novos = [r for r in resultados if not r.duplicada]
+    duplicados = [r for r in resultados if r.duplicada]
+
+    if novos:
+        total_itens = sum(r.itens_total for r in novos)
+        total_hits = sum(r.cache_hits for r in novos)
+        total_llm = sum(r.itens_enviados_llm for r in novos)
+        st.sidebar.success(
+            f"{len(novos)} nota(s) importada(s) ({total_itens} itens: "
+            f"{total_hits} via cache, {total_llm} inéditos)."
+        )
+    if duplicados:
+        st.sidebar.info(f"{len(duplicados)} nota(s) ignorada(s) por já existirem no histórico.")
+
+
+def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
+    """Renderiza os 3 canais de entrada de NFC-e na sidebar. Retorna True se houve nova ingestão."""
+    st.sidebar.subheader("📥 Importar Nova NFC-e")
+    houve_alteracao = False
+
+    aba_qr, aba_url, aba_ex = st.sidebar.tabs(["📷 QR Code", "🔗 URL", "📦 Exemplos"])
+
+    with aba_qr:
+        st.caption("Envie uma foto ou capture pela câmera (redimensionamento automático até 1200px).")
+        arquivo = st.file_uploader(
+            "Foto do QR Code",
+            type=["png", "jpg", "jpeg", "webp"],
+            key="upload_qr_nfce",
+            label_visibility="collapsed",
+        )
+        usar_camera = st.checkbox("Usar câmera do dispositivo", value=False, key="toggle_camera_qr")
+        foto_camera = st.camera_input("Capturar QR Code", key="camera_qr_nfce") if usar_camera else None
+
+        fonte_imagem = foto_camera if foto_camera is not None else arquivo
+        if fonte_imagem is not None and st.button("Ler QR Code e Importar", width="stretch", type="primary"):
+            with st.spinner("Decodificando QR Code e consultando SEFAZ-RS..."):
+                leitura = ler_qr_code_bytes(fonte_imagem.getvalue())
+                if not leitura.sucesso or not leitura.conteudo:
+                    st.error(leitura.erro or "Falha na leitura do QR Code.")
+                else:
+                    st.caption(
+                        f"QR lido via `{leitura.metodo}` "
+                        f"({leitura.dimensoes_originais} → {leitura.dimensoes_processadas})."
+                    )
+                    try:
+                        nota = extrair_nota_da_url(leitura.conteudo, origem="qr_code")
+                        res = categorizador.processar_nota(nota)
+                        _exibir_feedback_ingestao([res])
+                        houve_alteracao = not res.duplicada
+                    except SefazScrapingError as exc:
+                        st.error(str(exc))
+                    except Exception as exc:
+                        st.error(f"Erro ao categorizar nota: {exc}")
+
+    with aba_url:
+        st.caption("Plano B: cole a URL pública da consulta NFC-e (SEFAZ-RS / SVRS).")
+        url_manual = st.text_input(
+            "URL da NFC-e",
+            placeholder="https://www.sefaz.rs.gov.br/NFCE/NFCE-COM.aspx?p=...",
+            key="input_url_sefaz",
+        )
+        if st.button("Consultar URL e Importar", width="stretch", type="primary"):
+            if not url_manual.strip():
+                st.warning("Cole uma URL válida antes de consultar.")
+            else:
+                with st.spinner("Consultando SEFAZ-RS e categorizando itens em lote..."):
+                    try:
+                        nota = extrair_nota_da_url(url_manual.strip(), origem="url")
+                        res = categorizador.processar_nota(nota)
+                        _exibir_feedback_ingestao([res])
+                        houve_alteracao = not res.duplicada
+                    except SefazScrapingError as exc:
+                        st.error(str(exc))
+                    except Exception as exc:
+                        st.error(f"Erro ao processar URL: {exc}")
+
+    with aba_ex:
+        st.caption("Plano B offline: carregue notas realistas para testar cache, gráficos e IA.")
+        if st.button("Carregar Todas as 5 Notas Exemplo", width="stretch", type="primary", key="btn_load_all_samples"):
+            with st.spinner("Processando 5 notas de exemplo (Fase 1 + Cache)..."):
+                try:
+                    resultados = [categorizador.processar_nota(n) for n in obter_notas_exemplo()]
+                    _exibir_feedback_ingestao(resultados)
+                    houve_alteracao = any(not r.duplicada for r in resultados)
+                except Exception as exc:
+                    st.error(f"Erro ao processar notas de exemplo: {exc}")
+
+        mapa_exemplos = obter_mapa_notas_exemplo()
+        escolha = st.selectbox(
+            "Ou importar 1 nota por vez (ideal para ver Cache Hits):",
+            options=list(mapa_exemplos.keys()),
+            key="select_single_sample",
+        )
+        if st.button("Importar Nota Selecionada", width="stretch", key="btn_load_one_sample"):
+            with st.spinner("Processando nota selecionada..."):
+                try:
+                    res = categorizador.processar_nota(mapa_exemplos[escolha])
+                    _exibir_feedback_ingestao([res])
+                    houve_alteracao = not res.duplicada
+                except Exception as exc:
+                    st.error(f"Erro ao importar nota: {exc}")
+
+    return houve_alteracao
