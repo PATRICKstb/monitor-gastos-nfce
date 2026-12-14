@@ -1,0 +1,57 @@
+# ==============================================================================
+# Monitor Inteligente de Gastos (NFC-e) — .gitignore
+# ==============================================================================
+
+# Ambientes virtuais Python
+.venv/
+venv/
+env/
+ENV/
+
+# Bytecode e caches Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Variáveis de ambiente e segredos (NUNCA commitar chaves reais!)
+.env
+.env.local
+.env.*.local
+.streamlit/secrets.toml
+
+# Banco de dados SQLite local e arquivos temporários de BD
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+data/*.db
+data/*.sqlite*
+
+# Testes e cobertura
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.mypy_cache/
+.ruff_cache/
+
+# IDEs e editores
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Sistema operacional (Windows / macOS / Linux)
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Pacotes de entrega gerados e logs
+*.zip
+*.log
