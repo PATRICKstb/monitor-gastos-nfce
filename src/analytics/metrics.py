@@ -77,22 +77,39 @@ def filtrar_itens(
     return resultado
 
 
-def aplicar_filtros_cruzados(
-    itens: Sequence[Dict[str, Any]],
-    filtros_cf: Dict[str, List[Any]],
-    *,
-    excluir_eixo: Optional[str] = None,
-) -> List[Dict[str, Any]]:
-    """Aplica filtros de clique (cross-filtering), podendo excluir o eixo do próprio gráfico.
+SLOTS_CROSS_FILTER = ("fin", "bio", "cat", "subcat", "data")
 
-    Quando `excluir_eixo` é informado, o próprio gráfico mantém suas demais barras visíveis
-    (filtradas apenas pelos outros gráficos), permitindo trocar ou limpar a seleção estilo Power BI.
+
+def criar_cross_filters_vazios() -> Dict[str, Any]:
+    """Retorna o estado inicial limpo dos filtros cruzados por slot."""
+    return {slot: None for slot in SLOTS_CROSS_FILTER}
+
+
+def _normalizar_para_lista(valor: Any) -> Optional[List[Any]]:
+    if valor is None:
+        return None
+    if isinstance(valor, (list, tuple, set)):
+        lista = [v for v in valor if v is not None]
+        return lista or None
+    return [valor]
+
+
+def aplicar_cross_filters(
+    itens: Sequence[Dict[str, Any]],
+    cross_filters: Dict[str, Any],
+    *,
+    excluir_slot: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Aplica seleções múltiplas entre gráficos (lógica E / AND), podendo excluir um slot.
+
+    Quando `excluir_slot` é informado, aplica todos os filtros ativos dos OUTROS gráficos,
+    mantendo o próprio gráfico com suas demais barras visíveis e consistentes.
     """
-    fin = None if excluir_eixo == "saude_financeira" else (filtros_cf.get("saude_financeira") or None)
-    bio = None if excluir_eixo == "saude_biologica" else (filtros_cf.get("saude_biologica") or None)
-    cats = None if excluir_eixo == "categoria_macro" else (filtros_cf.get("categoria_macro") or None)
-    subcats = None if excluir_eixo == "subcategoria" else (filtros_cf.get("subcategoria") or None)
-    datas = None if excluir_eixo == "data_compra" else (filtros_cf.get("data_compra") or None)
+    fin = None if excluir_slot == "fin" else _normalizar_para_lista(cross_filters.get("fin"))
+    bio = None if excluir_slot == "bio" else _normalizar_para_lista(cross_filters.get("bio"))
+    cats = None if excluir_slot == "cat" else _normalizar_para_lista(cross_filters.get("cat"))
+    subcats = None if excluir_slot == "subcat" else _normalizar_para_lista(cross_filters.get("subcat"))
+    datas = None if excluir_slot == "data" else _normalizar_para_lista(cross_filters.get("data"))
 
     return filtrar_itens(
         itens,
@@ -118,21 +135,19 @@ def extrair_pontos_plotly(estado_widget: Any) -> List[Dict[str, Any]]:
     return [dict(p) if isinstance(p, dict) else {} for p in points]
 
 
-def extrair_filtros_selecao_plotly(
-    *,
-    estado_fin: Any = None,
-    estado_bio: Any = None,
-    estado_cat: Any = None,
-    estado_subcat: Any = None,
-    estado_tempo: Any = None,
-) -> Dict[str, List[Any]]:
-    """Converte o estado de seleção dos 5 gráficos Plotly em um dicionário de filtros ativos."""
-    rotulo_para_fin = {v: k for k, v in ROTULOS_FINANCEIRO.items()}
-    rotulo_para_bio = {v: k for k, v in ROTULOS_BIOLOGICO.items()}
+def extrair_valor_slot_plotly(slot: str, estado_widget: Any) -> Any:
+    """Extrai o valor selecionado para um único slot a partir de `selection['points']`.
 
-    def _extrair_niveis(estado: Any, mapa_rotulo: Dict[str, int]) -> List[int]:
+    Retorna `None` quando `points` vier vazio (desseleção direta no gráfico).
+    """
+    pontos = extrair_pontos_plotly(estado_widget)
+    if not pontos:
+        return None
+
+    if slot in ("fin", "bio"):
+        mapa = {v: k for k, v in (ROTULOS_FINANCEIRO if slot == "fin" else ROTULOS_BIOLOGICO).items()}
         niveis: List[int] = []
-        for p in extrair_pontos_plotly(estado):
+        for p in pontos:
             custom = p.get("customdata")
             nivel: Optional[int] = None
             if isinstance(custom, (list, tuple)) and custom:
@@ -143,29 +158,24 @@ def extrair_filtros_selecao_plotly(
             elif isinstance(custom, (int, float)):
                 nivel = int(custom)
             if nivel is None:
-                y_val = str(p.get("y") or "")
-                nivel = mapa_rotulo.get(y_val)
+                nivel = mapa.get(str(p.get("y") or ""))
             if nivel in (1, 2, 3) and nivel not in niveis:
                 niveis.append(nivel)
-        return sorted(niveis)
+        if not niveis:
+            return None
+        return niveis[0] if len(niveis) == 1 else sorted(niveis)
 
-    def _extrair_campo_str(estado: Any, campo: str) -> List[str]:
-        valores: List[str] = []
-        for p in extrair_pontos_plotly(estado):
-            val = p.get(campo)
-            if val is not None:
-                texto = str(val).strip()
-                if texto and texto not in valores:
-                    valores.append(texto)
-        return valores
-
-    return {
-        "saude_financeira": _extrair_niveis(estado_fin, rotulo_para_fin),
-        "saude_biologica": _extrair_niveis(estado_bio, rotulo_para_bio),
-        "categoria_macro": _extrair_campo_str(estado_cat, "y"),
-        "subcategoria": _extrair_campo_str(estado_subcat, "y"),
-        "data_compra": sorted(_extrair_campo_str(estado_tempo, "x")),
-    }
+    campo = "x" if slot == "data" else "y"
+    valores: List[str] = []
+    for p in pontos:
+        val = p.get(campo)
+        if val is not None:
+            texto = str(val).strip()
+            if texto and texto not in valores:
+                valores.append(texto)
+    if not valores:
+        return None
+    return valores[0] if len(valores) == 1 else valores
 
 
 def calcular_media_ponderada(valores_e_pesos: Iterable[Tuple[float, float]]) -> Optional[float]:

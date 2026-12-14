@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from src.analytics.metrics import (
-    aplicar_filtros_cruzados,
+    aplicar_cross_filters,
     calcular_metricas_dashboard,
     converter_media_para_score,
-    extrair_filtros_selecao_plotly,
+    criar_cross_filters_vazios,
+    extrair_valor_slot_plotly,
     filtrar_itens,
     montar_resumo_agregado,
 )
@@ -225,20 +226,16 @@ def test_filtro_mercado_vs_geral_e_score() -> None:
     assert converter_media_para_score(3.0) == 0.0
 
 
-def test_cross_filtering_extracao_e_aplicacao_combinada() -> None:
+def test_cross_filtering_multiplo_and_e_intersecao_vazia() -> None:
     estado_fin = {"selection": {"points": [{"y": "3 - Supérfluo", "customdata": [3]}]}}
-    estado_subcat = {"selection": {"points": [{"y": "Ultraprocessados"}]}}
-    estado_tempo = {"selection": {"points": [{"x": "2026-12-03"}]}}
+    estado_bio = {"selection": {"points": [{"y": "1 - Benéfico", "customdata": [1]}]}}
+    estado_vazio = {"selection": {"points": []}}
+    estado_data = {"selection": {"points": [{"x": "2026-12-03"}]}}
 
-    filtros = extrair_filtros_selecao_plotly(
-        estado_fin=estado_fin,
-        estado_subcat=estado_subcat,
-        estado_tempo=estado_tempo,
-    )
-    assert filtros["saude_financeira"] == [3]
-    assert filtros["subcategoria"] == ["Ultraprocessados"]
-    assert filtros["data_compra"] == ["2026-12-03"]
-    assert filtros["saude_biologica"] == []
+    assert extrair_valor_slot_plotly("fin", estado_fin) == 3
+    assert extrair_valor_slot_plotly("bio", estado_bio) == 1
+    assert extrair_valor_slot_plotly("fin", estado_vazio) is None
+    assert extrair_valor_slot_plotly("data", estado_data) == "2026-12-03"
 
     itens = [
         _item(
@@ -268,21 +265,33 @@ def test_cross_filtering_extracao_e_aplicacao_combinada() -> None:
         _item(
             item_id=3,
             data="2026-11-18",
-            nome="Biscoito Recheado",
-            desc_norm="biscoito recheado",
+            nome="Azeite Extra Virgem",
+            desc_norm="azeite extra virgem",
             cat="Alimentação",
-            subcat="Ultraprocessados",
-            vunit=5.0,
-            vtotal=10.0,
-            fin=3,
-            bio=3,
+            subcat="Gorduras Boas",
+            vunit=40.0,
+            vtotal=40.0,
+            fin=2,
+            bio=1,
         ),
     ]
 
-    # Todos os filtros de clique combinados -> apenas item 1
-    filtrados_todos = aplicar_filtros_cruzados(itens, filtros)
-    assert [i["id"] for i in filtrados_todos] == [1]
+    # Lógica E / AND: bio=1 AND fin=1 -> apenas item 2 (Banana Prata)
+    filtros_and = criar_cross_filters_vazios()
+    filtros_and["bio"] = 1
+    filtros_and["fin"] = 1
+    assert [i["id"] for i in aplicar_cross_filters(itens, filtros_and)] == [2]
 
-    # Excluindo o eixo 'data_compra' (para o próprio gráfico temporal manter todas as datas compatíveis) -> itens 1 e 3
-    filtrados_sem_data = aplicar_filtros_cruzados(itens, filtros, excluir_eixo="data_compra")
-    assert [i["id"] for i in filtrados_sem_data] == [1, 3]
+    # Para o próprio gráfico `fin`, exclui o slot `fin` (aplica só bio=1) -> itens 2 e 3
+    assert [i["id"] for i in aplicar_cross_filters(itens, filtros_and, excluir_slot="fin")] == [2, 3]
+
+    # Interseção vazia segura: fin=3 AND bio=1 -> 0 itens, sem erro de divisão por zero
+    filtros_vazia = criar_cross_filters_vazios()
+    filtros_vazia["fin"] = 3
+    filtros_vazia["bio"] = 1
+    intersecao_vazia = aplicar_cross_filters(itens, filtros_vazia)
+    assert intersecao_vazia == []
+    metricas_vazias = calcular_metricas_dashboard(intersecao_vazia)
+    assert metricas_vazias["total_gasto"] == 0.0
+    assert metricas_vazias["media_saude_biologica"] is None
+    assert metricas_vazias["alertas"] == []

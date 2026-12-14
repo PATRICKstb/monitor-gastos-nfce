@@ -1,9 +1,9 @@
-"""Dashboard principal do Monitor Inteligente de Gastos (NFC-e) em Streamlit com Cross-Filtering."""
+"""Dashboard principal do Monitor Inteligente de Gastos (NFC-e) em Streamlit com Cross-Filtering (AND)."""
 
 from __future__ import annotations
 
 from datetime import date
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import pandas as pd
 import streamlit as st
@@ -13,9 +13,11 @@ from src.ai.categorizer import CategorizadorProdutos
 from src.analytics.metrics import (
     ROTULOS_BIOLOGICO,
     ROTULOS_FINANCEIRO,
-    aplicar_filtros_cruzados,
+    SLOTS_CROSS_FILTER,
+    aplicar_cross_filters,
     calcular_metricas_dashboard,
-    extrair_filtros_selecao_plotly,
+    criar_cross_filters_vazios,
+    extrair_valor_slot_plotly,
     filtrar_itens,
     montar_resumo_agregado,
 )
@@ -42,68 +44,94 @@ st.set_page_config(
 )
 
 
-def _obter_chaves_cross_filter() -> Dict[str, str]:
-    """Gera chaves versionadas para os gráficos clicáveis, permitindo reset limpo via botão."""
-    seq = int(st.session_state.setdefault("cf_reset_seq", 0))
-    return {
-        "fin": f"cf_chart_fin_{seq}",
-        "bio": f"cf_chart_bio_{seq}",
-        "cat": f"cf_chart_cat_{seq}",
-        "subcat": f"cf_chart_subcat_{seq}",
-        "tempo": f"cf_chart_tempo_{seq}",
+def _garantir_estado_cross_filter() -> None:
+    """Inicializa `cross_filters` e `chart_versions` independentes por slot no `session_state`."""
+    if "cross_filters" not in st.session_state:
+        st.session_state["cross_filters"] = criar_cross_filters_vazios()
+    else:
+        for slot in SLOTS_CROSS_FILTER:
+            st.session_state["cross_filters"].setdefault(slot, None)
+
+    if "chart_versions" not in st.session_state:
+        st.session_state["chart_versions"] = {slot: 0 for slot in SLOTS_CROSS_FILTER}
+    else:
+        for slot in SLOTS_CROSS_FILTER:
+            st.session_state["chart_versions"].setdefault(slot, 0)
+
+
+def _chart_key(slot: str) -> str:
+    ver = int(st.session_state["chart_versions"][slot])
+    return f"chart_{slot}_v{ver}"
+
+
+def _criar_callback_selecao(slot: str, chart_key: str):
+    """Cria o callback `on_select` sem argumentos extras (exigido por `st.plotly_chart`).
+
+    - Atualiza APENAS `cross_filters[slot]` preservando os demais filtros ativos (lógica E / AND).
+    - Se `selection['points']` vier vazio, limpa apenas `cross_filters[slot] = None`.
+    """
+
+    def _callback() -> None:
+        estado = st.session_state.get(chart_key)
+        valor = extrair_valor_slot_plotly(slot, estado)
+        st.session_state["cross_filters"][slot] = valor
+
+    return _callback
+
+
+def _remover_filtro_slot(slot: str) -> None:
+    """Remove um filtro individual pelo chip '✕' e reseta a seleção visual APENAS daquele gráfico."""
+    ver_atual = int(st.session_state["chart_versions"][slot])
+    st.session_state.pop(f"chart_{slot}_v{ver_atual}", None)
+    st.session_state["cross_filters"][slot] = None
+    st.session_state["chart_versions"][slot] = ver_atual + 1
+
+
+def _limpar_todos_cross_filters() -> None:
+    """Zera todos os filtros ativos de clique e incrementa todas as versões dos gráficos."""
+    for slot in SLOTS_CROSS_FILTER:
+        ver_atual = int(st.session_state["chart_versions"][slot])
+        st.session_state.pop(f"chart_{slot}_v{ver_atual}", None)
+        st.session_state["cross_filters"][slot] = None
+        st.session_state["chart_versions"][slot] = ver_atual + 1
+
+
+def _formatar_valor_chip(slot: str, valor: Any) -> str:
+    itens = valor if isinstance(valor, list) else [valor]
+    if slot == "fin":
+        return ", ".join(ROTULOS_FINANCEIRO.get(int(v), str(v)) for v in itens)
+    if slot == "bio":
+        return ", ".join(ROTULOS_BIOLOGICO.get(int(v), str(v)) for v in itens)
+    return ", ".join(str(v) for v in itens)
+
+
+def _obter_chips_ativos(cross_filters: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """Retorna lista de `(slot, rotulo_chip)` para todos os filtros de clique ativos."""
+    prefixos = {
+        "fin": "💰 Saúde Financeira",
+        "bio": "🥗 Saúde Biológica",
+        "cat": "🏷️ Categoria",
+        "subcat": "📂 Subcategoria",
+        "data": "📅 Data",
     }
-
-
-def _limpar_selecoes_cross_filter() -> None:
-    """Zera todas as seleções ativas dos gráficos incrementando a versão das chaves."""
-    chaves_atuais = _obter_chaves_cross_filter()
-    for chave in chaves_atuais.values():
-        st.session_state.pop(chave, None)
-    st.session_state["cf_reset_seq"] = int(st.session_state.get("cf_reset_seq", 0)) + 1
-    st.session_state["cf_active_filters"] = {
-        "saude_financeira": [],
-        "saude_biologica": [],
-        "categoria_macro": [],
-        "subcategoria": [],
-        "data_compra": [],
-    }
-
-
-def _montar_badges_cross_filter(filtros_cf: Dict[str, List[Any]]) -> List[str]:
-    """Cria rótulos legíveis para a faixa de filtros ativos abaixo dos KPIs."""
-    badges: List[str] = []
-    if filtros_cf.get("saude_financeira"):
-        nomes = ", ".join(ROTULOS_FINANCEIRO[n] for n in filtros_cf["saude_financeira"])
-        badges.append(f"💰 Saúde Financeira: {nomes}")
-    if filtros_cf.get("saude_biologica"):
-        nomes = ", ".join(ROTULOS_BIOLOGICO[n] for n in filtros_cf["saude_biologica"])
-        badges.append(f"🥗 Saúde Biológica: {nomes}")
-    if filtros_cf.get("categoria_macro"):
-        badges.append(f"🏷️ Categoria: {', '.join(filtros_cf['categoria_macro'])}")
-    if filtros_cf.get("subcategoria"):
-        badges.append(f"📂 Subcategoria: {', '.join(filtros_cf['subcategoria'])}")
-    if filtros_cf.get("data_compra"):
-        badges.append(f"📅 Data: {', '.join(filtros_cf['data_compra'])}")
-    return badges
+    chips: List[Tuple[str, str]] = []
+    for slot in SLOTS_CROSS_FILTER:
+        valor = cross_filters.get(slot)
+        if valor is not None:
+            chips.append((slot, f"{prefixos[slot]}: {_formatar_valor_chip(slot, valor)}"))
+    return chips
 
 
 def main() -> None:
     aplicar_estilos_customizados()
+    _garantir_estado_cross_filter()
+
     settings = load_settings()
     db = DatabaseManager(settings.database_path)
 
-    # Lê seleções ativas dos gráficos ANTES de calcular quaisquer métricas/KPIs
-    cf_keys = _obter_chaves_cross_filter()
-    filtros_cf = extrair_filtros_selecao_plotly(
-        estado_fin=st.session_state.get(cf_keys["fin"]),
-        estado_bio=st.session_state.get(cf_keys["bio"]),
-        estado_cat=st.session_state.get(cf_keys["cat"]),
-        estado_subcat=st.session_state.get(cf_keys["subcat"]),
-        estado_tempo=st.session_state.get(cf_keys["tempo"]),
-    )
-    st.session_state["cf_active_filters"] = filtros_cf
-    badges_cf = _montar_badges_cross_filter(filtros_cf)
-    tem_cross_filter = bool(badges_cf)
+    cross_filters: Dict[str, Any] = st.session_state["cross_filters"]
+    chips_ativos = _obter_chips_ativos(cross_filters)
+    tem_cross_filter = bool(chips_ativos)
 
     # ==========================================================================
     # SIDEBAR — Configuração da IA, Recorte Principal, Filtros e Ingestão
@@ -204,7 +232,7 @@ def main() -> None:
     st.title("Monitor Inteligente de Gastos (NFC-e)")
     st.caption(
         "Pipeline de IA em 2 Fases (Cache + Batching com Structured Outputs + Camada Determinística Python/SQL) "
-        "com filtragem cruzada interativa nos gráficos."
+        "com filtragem cruzada múltipla (AND) interativa nos gráficos."
     )
 
     # Estado vazio inicial (onboarding de 1 clique)
@@ -235,11 +263,11 @@ def main() -> None:
         data_fim=data_fim_str,
     )
 
-    # 2) Base final combinando Sidebar + TODOS os filtros de clique (Cross-Filtering)
-    itens_filtrados = aplicar_filtros_cruzados(itens_sidebar, filtros_cf)
+    # 2) Base final combinando Sidebar + TODOS os filtros de clique ativos (lógica E / AND)
+    itens_filtrados = aplicar_cross_filters(itens_sidebar, cross_filters)
 
     recorte_efetivo_label = (
-        f"{recorte_opcao} [Filtrado: {' | '.join(badges_cf)}]"
+        f"{recorte_opcao} [Filtrado: {' | '.join(lbl for _, lbl in chips_ativos)}]"
         if tem_cross_filter
         else recorte_opcao
     )
@@ -253,7 +281,7 @@ def main() -> None:
     resumo_agregado = montar_resumo_agregado(metricas)
 
     # ==========================================================================
-    # CARDS KPI PRINCIPAIS (recalculados instantaneamente pelo cross-filtering)
+    # CARDS KPI PRINCIPAIS (aplicam TODOS os filtros ativos combinados, seguros para 0 itens)
     # ==========================================================================
     k1, k2, k3, k4 = st.columns(4)
     with k1:
@@ -264,13 +292,18 @@ def main() -> None:
             delta_color="off",
         )
     with k2:
+        tem_itens = metricas["total_itens"] > 0
         m_fin = metricas["media_saude_financeira"]
         s_fin = metricas["score_financeiro_100"]
         st.metric(
             label="Saúde Financeira (1–3)",
-            value=f"{m_fin:.2f} / 3,00" if metricas["total_itens"] else "—",
-            delta=f"Score {s_fin:.0f}/100 • {descrever_nivel_saude(m_fin if metricas['total_itens'] else None)}",
-            delta_color="normal" if (s_fin or 0) >= 60 else "inverse",
+            value=f"{m_fin:.2f} / 3,00" if tem_itens else "—",
+            delta=(
+                f"Score {s_fin:.0f}/100 • {descrever_nivel_saude(m_fin)}"
+                if tem_itens
+                else "Sem itens na interseção"
+            ),
+            delta_color=("normal" if (s_fin or 0) >= 60 else "inverse") if tem_itens else "off",
             help="Escala ponderada pelo valor gasto: 1 = Essencial, 2 = Questionável, 3 = Supérfluo.",
         )
     with k3:
@@ -282,9 +315,13 @@ def main() -> None:
             delta=(
                 f"Score {s_bio:.0f}/100 • {metricas['itens_biologia_na']} N/A"
                 if m_bio is not None
-                else f"{metricas['itens_biologia_na']} item(ns) N/A"
+                else (
+                    f"{metricas['itens_biologia_na']} item(ns) N/A"
+                    if metricas["total_itens"] > 0
+                    else "Sem itens na interseção"
+                )
             ),
-            delta_color="normal" if (s_bio or 0) >= 60 else "inverse",
+            delta_color=("normal" if (s_bio or 0) >= 60 else "inverse") if m_bio is not None else "off",
             help="Escala nutricional ponderada: 1 = Benéfico, 2 = Neutro, 3 = Prejudicial. Itens N/A (NULL) são sempre ignorados.",
         )
     with k4:
@@ -298,25 +335,33 @@ def main() -> None:
         )
 
     # ==========================================================================
-    # FAIXA DE DESTAQUE DO CROSS-FILTERING (logo abaixo dos KPIs)
+    # FAIXA DE FILTROS ATIVOS COM CHIPS NATIVOS REMOVÍVEIS "✕"
     # ==========================================================================
     if tem_cross_filter:
         with st.container(border=True):
-            col_cf_txt, col_cf_btn = st.columns([2.6, 1.4], vertical_alignment="center")
-            with col_cf_txt:
-                chips_html = "".join(f'<span class="cf-chip">{badge}</span>' for badge in badges_cf)
-                st.markdown(
-                    f"**🎯 Filtros de clique ativos (Cross-Filtering):**<br>{chips_html}",
-                    unsafe_allow_html=True,
-                )
-            with col_cf_btn:
+            col_titulo, col_limpar = st.columns([2.6, 1.4], vertical_alignment="center")
+            with col_titulo:
+                st.markdown("**🎯 Filtros de clique ativos (Cross-Filtering — lógica E / AND):**")
+            with col_limpar:
                 st.button(
                     "🧹 Limpar seleção dos gráficos",
-                    key="btn_clear_cross_filter",
+                    key="btn_clear_all_cross_filters",
                     type="secondary",
                     width="stretch",
-                    on_click=_limpar_selecoes_cross_filter,
+                    on_click=_limpar_todos_cross_filters,
                 )
+
+            cols_chips = st.columns(len(chips_ativos))
+            for col_chip, (slot, rotulo) in zip(cols_chips, chips_ativos):
+                with col_chip:
+                    st.button(
+                        f"{rotulo}  ✕",
+                        key=f"btn_remove_cf_{slot}",
+                        width="stretch",
+                        on_click=_remover_filtro_slot,
+                        args=(slot,),
+                        help="Clique para remover apenas este filtro e resetar a seleção do respectivo gráfico.",
+                    )
 
     st.divider()
 
@@ -333,7 +378,7 @@ def main() -> None:
     )
 
     # --------------------------------------------------------------------------
-    # ABA 1: VISÃO GERAL & SAÚDE (todos os gráficos clicáveis com cross-filtering)
+    # ABA 1: VISÃO GERAL & SAÚDE (Cross-Filtering múltiplo com lógica E / AND)
     # --------------------------------------------------------------------------
     with aba_visao:
         if not itens_sidebar:
@@ -341,68 +386,78 @@ def main() -> None:
         else:
             if not itens_filtrados and tem_cross_filter:
                 st.warning(
-                    "A combinação atual de cliques nos gráficos não possui itens correspondentes. "
-                    "Clique em **Limpar seleção dos gráficos** acima para restaurar a visualização."
+                    "A combinação atual de filtros (interseção E / AND) resultou em **0 itens**. "
+                    "Remova um dos chips **✕** acima ou clique em **Limpar seleção dos gráficos**."
                 )
 
-            # Cada gráfico recebe os itens filtrados por TODOS os OUTROS gráficos (estilo Power BI),
-            # mantendo suas próprias barras visíveis e destacadas para facilitar troca/desseleção.
+            # Cada gráfico calcula suas barras aplicando todos os filtros ativos EXCETO o seu próprio slot
             m_fin_chart = calcular_metricas_dashboard(
-                aplicar_filtros_cruzados(itens_sidebar, filtros_cf, excluir_eixo="saude_financeira"),
+                aplicar_cross_filters(itens_sidebar, cross_filters, excluir_slot="fin"),
                 recorte_label=recorte_opcao,
             )
             m_bio_chart = calcular_metricas_dashboard(
-                aplicar_filtros_cruzados(itens_sidebar, filtros_cf, excluir_eixo="saude_biologica"),
+                aplicar_cross_filters(itens_sidebar, cross_filters, excluir_slot="bio"),
                 recorte_label=recorte_opcao,
             )
             m_cat_chart = calcular_metricas_dashboard(
-                aplicar_filtros_cruzados(itens_sidebar, filtros_cf, excluir_eixo="categoria_macro"),
+                aplicar_cross_filters(itens_sidebar, cross_filters, excluir_slot="cat"),
                 recorte_label=recorte_opcao,
             )
             m_subcat_chart = calcular_metricas_dashboard(
-                aplicar_filtros_cruzados(itens_sidebar, filtros_cf, excluir_eixo="subcategoria"),
+                aplicar_cross_filters(itens_sidebar, cross_filters, excluir_slot="subcat"),
                 recorte_label=recorte_opcao,
             )
-            m_tempo_chart = calcular_metricas_dashboard(
-                aplicar_filtros_cruzados(itens_sidebar, filtros_cf, excluir_eixo="data_compra"),
+            m_data_chart = calcular_metricas_dashboard(
+                aplicar_cross_filters(itens_sidebar, cross_filters, excluir_slot="data"),
                 recorte_label=recorte_opcao,
             )
 
+            key_fin = _chart_key("fin")
+            key_bio = _chart_key("bio")
+            key_cat = _chart_key("cat")
+            key_subcat = _chart_key("subcat")
+            key_data = _chart_key("data")
+
             col_g1, col_g2 = st.columns(2)
             with col_g1:
+                # Subtítulo usa a média dos dados EFETIVAMENTE plotados em m_fin_chart!
+                media_fin_plot = (
+                    m_fin_chart["media_saude_financeira"] if m_fin_chart["total_itens"] > 0 else None
+                )
                 fig_fin = grafico_barras_saude(
                     m_fin_chart["distribuicao_financeira_valor"],
                     m_fin_chart["distribuicao_financeira_pct"],
                     titulo="💰 Distribuição — Saúde Financeira",
-                    media=metricas["media_saude_financeira"] if metricas["total_itens"] else None,
-                    niveis_selecionados=filtros_cf["saude_financeira"],
+                    media=media_fin_plot,
+                    niveis_selecionados=cross_filters["fin"],
                 )
                 st.plotly_chart(
                     fig_fin,
                     width="stretch",
-                    key=cf_keys["fin"],
-                    on_select="rerun",
+                    key=key_fin,
+                    on_select=_criar_callback_selecao("fin", key_fin),
                     selection_mode="points",
                 )
 
             with col_g2:
-                if m_bio_chart["media_saude_biologica"] is not None:
+                if m_bio_chart["media_saude_biologica"] is not None or cross_filters["bio"] is not None:
+                    # Subtítulo usa a média dos dados EFETIVAMENTE plotados em m_bio_chart!
                     fig_bio = grafico_barras_saude(
                         m_bio_chart["distribuicao_biologica_valor"],
                         m_bio_chart["distribuicao_biologica_pct"],
                         titulo="🥗 Distribuição — Saúde Biológica (sem itens N/A)",
-                        media=metricas["media_saude_biologica"],
-                        niveis_selecionados=filtros_cf["saude_biologica"],
+                        media=m_bio_chart["media_saude_biologica"],
+                        niveis_selecionados=cross_filters["bio"],
                     )
                     st.plotly_chart(
                         fig_bio,
                         width="stretch",
-                        key=cf_keys["bio"],
-                        on_select="rerun",
+                        key=key_bio,
+                        on_select=_criar_callback_selecao("bio", key_bio),
                         selection_mode="points",
                     )
                     st.caption(
-                        f"ℹ️ {metricas['itens_biologia_na']} item(ns) com `saude_biologica = NULL` "
+                        f"ℹ️ {m_bio_chart['itens_biologia_na']} item(ns) com `saude_biologica = NULL` "
                         "(ex.: limpeza, higiene, eletrônicos, casa) foram excluídos automaticamente deste gráfico e da média."
                     )
                 else:
@@ -417,13 +472,13 @@ def main() -> None:
                     m_cat_chart["gastos_por_categoria"],
                     titulo="🏷️ Gastos por Categoria Macro",
                     cor_principal="#2563EB",
-                    selecionados=filtros_cf["categoria_macro"],
+                    selecionados=cross_filters["cat"],
                 )
                 st.plotly_chart(
                     fig_cat,
                     width="stretch",
-                    key=cf_keys["cat"],
-                    on_select="rerun",
+                    key=key_cat,
+                    on_select=_criar_callback_selecao("cat", key_cat),
                     selection_mode="points",
                 )
 
@@ -433,31 +488,34 @@ def main() -> None:
                     titulo="📂 Top Subcategorias por Gasto",
                     cor_principal="#8B5CF6",
                     top_n=8,
-                    selecionados=filtros_cf["subcategoria"],
+                    selecionados=cross_filters["subcat"],
                 )
                 st.plotly_chart(
                     fig_subcat,
                     width="stretch",
-                    key=cf_keys["subcat"],
-                    on_select="rerun",
+                    key=key_subcat,
+                    on_select=_criar_callback_selecao("subcat", key_subcat),
                     selection_mode="points",
                 )
 
-            if len(m_tempo_chart["evolucao_temporal"]) >= 1:
+            if len(m_data_chart["evolucao_temporal"]) >= 1:
                 fig_tempo = grafico_evolucao_temporal(
-                    m_tempo_chart["evolucao_temporal"],
-                    datas_selecionadas=filtros_cf["data_compra"],
+                    m_data_chart["evolucao_temporal"],
+                    datas_selecionadas=cross_filters["data"],
                 )
                 st.plotly_chart(
                     fig_tempo,
                     width="stretch",
-                    key=cf_keys["tempo"],
-                    on_select="rerun",
+                    key=key_data,
+                    on_select=_criar_callback_selecao("data", key_data),
                     selection_mode="points",
                 )
 
             st.subheader("🚨 Alertas e Anomalias (Camada Determinística — 0 Tokens)")
-            renderizar_alertas(metricas["alertas"])
+            if not itens_filtrados:
+                st.info("Nenhum item na interseção atual para avaliação de anomalias.")
+            else:
+                renderizar_alertas(metricas["alertas"])
 
             col_of1, col_of2 = st.columns(2)
             with col_of1:
@@ -621,14 +679,14 @@ def main() -> None:
             st.write("")
             if st.button("🗑️ Excluir Nota", width="stretch"):
                 db.excluir_nota(opcoes_del[nota_sel_del])
-                _limpar_selecoes_cross_filter()
+                _limpar_todos_cross_filters()
                 st.rerun()
         with col_del3:
             st.write("")
             st.write("")
             if st.button("♻️ Limpar Tudo (incl. Cache)", width="stretch"):
                 db.limpar_dados_transacionais(limpar_cache=True)
-                _limpar_selecoes_cross_filter()
+                _limpar_todos_cross_filters()
                 st.rerun()
 
         st.divider()
@@ -679,6 +737,8 @@ def main() -> None:
                 df_itens = df_itens[mask]
 
             st.dataframe(df_itens, width="stretch", hide_index=True)
+        else:
+            st.info("Nenhum item corresponde à combinação atual de filtros.")
 
 
 if __name__ == "__main__":

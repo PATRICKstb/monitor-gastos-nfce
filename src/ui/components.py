@@ -96,20 +96,35 @@ def aplicar_estilos_customizados() -> None:
     )
 
 
+def _para_set_int(valor: Any) -> set[int]:
+    if valor is None:
+        return set()
+    if isinstance(valor, (list, tuple, set)):
+        return {int(v) for v in valor if v is not None}
+    return {int(valor)}
+
+
+def _para_set_str(valor: Any) -> set[str]:
+    if valor is None:
+        return set()
+    if isinstance(valor, (list, tuple, set)):
+        return {str(v) for v in valor if v is not None}
+    return {str(valor)}
+
+
 def grafico_barras_saude(
     distribuicao_valor: Dict[str, float],
     distribuicao_pct: Dict[str, float],
     titulo: str,
     media: Optional[float],
-    niveis_selecionados: Optional[Iterable[int]] = None,
+    niveis_selecionados: Any = None,
 ) -> go.Figure:
     """Cria barras horizontais clicáveis (ordem fixa 1 -> 2 -> 3) para Saúde Financeira ou Biológica.
 
-    Usa um único trace `go.Bar` com `customdata` por barra para garantir eventos
-    `selection_mode='points'` 100% confiáveis no Streamlit.
+    Usa um único trace `go.Bar` com `customdata`, `selectedpoints` sincronizado e
+    `selected`/`unselected` explícitos para seleção/desseleção confiável no Streamlit.
     """
-    selecionados_set = {int(n) for n in (niveis_selecionados or ())}
-    # Ordem 1 -> 2 -> 3 de cima para baixo (no eixo Y invertido ou array revertido)
+    selecionados_set = _para_set_int(niveis_selecionados)
     labels_ordem = list(distribuicao_valor.keys())
     labels_plot = list(reversed(labels_ordem))
 
@@ -118,6 +133,8 @@ def grafico_barras_saude(
     niveis = [NIVEL_POR_ROTULO.get(lbl, idx + 1) for idx, lbl in enumerate(labels_plot)]
     cores = [CORES_SAUDE.get(lbl, "#64748B") for lbl in labels_plot]
     textos = [f"{formatar_brl(v)} ({p:.1f}%)" for v, p in zip(values, pcts)]
+
+    indices_sel = [idx for idx, n in enumerate(niveis) if n in selecionados_set] if selecionados_set else None
 
     if selecionados_set:
         opacidades = [1.0 if n in selecionados_set else 0.30 for n in niveis]
@@ -132,36 +149,36 @@ def grafico_barras_saude(
     subtitulo = (
         f"Média ponderada: {media:.2f}/3,00 • Clique em uma barra para filtrar"
         if media is not None
-        else "Clique em uma barra para filtrar"
+        else "Sem itens aplicáveis neste filtro"
     )
 
-    fig = go.Figure(
-        data=[
-            go.Bar(
-                x=values,
-                y=labels_plot,
-                orientation="h",
-                customdata=[[n] for n in niveis],
-                text=textos,
-                textposition="outside",
-                cliponaxis=False,
-                marker=dict(
-                    color=cores,
-                    opacity=opacidades,
-                    line=dict(color=cores_borda, width=larguras_borda),
-                ),
-                selected=dict(
-                    marker=dict(opacity=1.0),
-                    textfont=dict(color="#F8FAFC"),
-                ),
-                unselected=dict(
-                    marker=dict(opacity=0.32),
-                    textfont=dict(color="rgba(148, 163, 184, 0.65)"),
-                ),
-                hovertemplate="<b>%{y}</b><br>Gasto: R$ %{x:,.2f}<br>Clique para filtrar<extra></extra>",
-            )
-        ]
+    bar_kwargs: Dict[str, Any] = dict(
+        x=values,
+        y=labels_plot,
+        orientation="h",
+        customdata=[[n] for n in niveis],
+        text=textos,
+        textposition="outside",
+        cliponaxis=False,
+        marker=dict(
+            color=cores,
+            opacity=opacidades,
+            line=dict(color=cores_borda, width=larguras_borda),
+        ),
+        selected=dict(
+            marker=dict(opacity=1.0),
+            textfont=dict(color="#F8FAFC"),
+        ),
+        unselected=dict(
+            marker=dict(opacity=0.32),
+            textfont=dict(color="rgba(148, 163, 184, 0.65)"),
+        ),
+        hovertemplate="<b>%{y}</b><br>Gasto: R$ %{x:,.2f}<br>Clique para selecionar/desmarcar<extra></extra>",
     )
+    if indices_sel:
+        bar_kwargs["selectedpoints"] = indices_sel
+
+    fig = go.Figure(data=[go.Bar(**bar_kwargs)])
     fig.update_layout(
         title=dict(
             text=f"{titulo}<br><sup style='color:#94A3B8'>{subtitulo}</sup>",
@@ -190,19 +207,27 @@ def grafico_barras_horizontais(
     titulo: str,
     cor_principal: str = "#2563EB",
     top_n: int = 10,
-    selecionados: Optional[Iterable[str]] = None,
+    selecionados: Any = None,
 ) -> go.Figure:
     """Cria gráfico de barras horizontais clicável ordenado por valor em R$."""
-    selecionados_set = set(selecionados or ())
+    selecionados_set = _para_set_str(selecionados)
     pares = list(dados.items())[:top_n]
     if not pares:
         fig = go.Figure()
-        fig.update_layout(title=titulo, height=340)
+        fig.update_layout(
+            title=dict(
+                text=f"{titulo}<br><sup style='color:#94A3B8'>Sem dados para esta combinação de filtros</sup>",
+                x=0.0,
+                font=dict(size=15),
+            ),
+            height=340,
+        )
         return fig
 
     df = pd.DataFrame(pares, columns=["Categoria", "Valor"]).sort_values("Valor", ascending=True)
     categorias = df["Categoria"].tolist()
     valores = df["Valor"].tolist()
+    indices_sel = [idx for idx, c in enumerate(categorias) if c in selecionados_set] if selecionados_set else None
 
     if selecionados_set:
         opacidades = [1.0 if c in selecionados_set else 0.30 for c in categorias]
@@ -215,32 +240,32 @@ def grafico_barras_horizontais(
 
     max_val = max(valores) if valores else 0.0
 
-    fig = go.Figure(
-        data=[
-            go.Bar(
-                x=valores,
-                y=categorias,
-                orientation="h",
-                text=[formatar_brl(v) for v in valores],
-                textposition="outside",
-                cliponaxis=False,
-                marker=dict(
-                    color=cor_principal,
-                    opacity=opacidades,
-                    line=dict(color=cores_borda, width=larguras_borda),
-                ),
-                selected=dict(
-                    marker=dict(opacity=1.0),
-                    textfont=dict(color="#F8FAFC"),
-                ),
-                unselected=dict(
-                    marker=dict(opacity=0.32),
-                    textfont=dict(color="rgba(148, 163, 184, 0.65)"),
-                ),
-                hovertemplate="<b>%{y}</b><br>Gasto: R$ %{x:,.2f}<br>Clique para filtrar<extra></extra>",
-            )
-        ]
+    bar_kwargs: Dict[str, Any] = dict(
+        x=valores,
+        y=categorias,
+        orientation="h",
+        text=[formatar_brl(v) for v in valores],
+        textposition="outside",
+        cliponaxis=False,
+        marker=dict(
+            color=cor_principal,
+            opacity=opacidades,
+            line=dict(color=cores_borda, width=larguras_borda),
+        ),
+        selected=dict(
+            marker=dict(opacity=1.0),
+            textfont=dict(color="#F8FAFC"),
+        ),
+        unselected=dict(
+            marker=dict(opacity=0.32),
+            textfont=dict(color="rgba(148, 163, 184, 0.65)"),
+        ),
+        hovertemplate="<b>%{y}</b><br>Gasto: R$ %{x:,.2f}<br>Clique para selecionar/desmarcar<extra></extra>",
     )
+    if indices_sel:
+        bar_kwargs["selectedpoints"] = indices_sel
+
+    fig = go.Figure(data=[go.Bar(**bar_kwargs)])
     fig.update_layout(
         title=dict(
             text=f"{titulo}<br><sup style='color:#94A3B8'>Clique em uma barra para filtrar</sup>",
@@ -266,12 +291,13 @@ def grafico_barras_horizontais(
 
 def grafico_evolucao_temporal(
     evolucao: Sequence[Dict[str, Any]],
-    datas_selecionadas: Optional[Iterable[str]] = None,
+    datas_selecionadas: Any = None,
 ) -> go.Figure:
     """Plota evolução temporal clicável (barras de gasto + linhas de score Financeiro/Biológico)."""
     df = pd.DataFrame(evolucao)
-    selecionadas_set = set(datas_selecionadas or ())
+    selecionadas_set = _para_set_str(datas_selecionadas)
     datas = df["data_compra"].tolist()
+    indices_sel = [idx for idx, d in enumerate(datas) if d in selecionadas_set] if selecionadas_set else None
 
     if selecionadas_set:
         cores_barras = [
@@ -285,28 +311,30 @@ def grafico_evolucao_temporal(
         larguras_borda = [0.0 for _ in datas]
         cores_borda = ["rgba(0,0,0,0)" for _ in datas]
 
-    fig = go.Figure()
-    fig.add_trace(
-        go.Bar(
-            x=datas,
-            y=df["valor_total"],
-            name="Gasto Total (R$)",
-            marker=dict(
-                color=cores_barras,
-                line=dict(color=cores_borda, width=larguras_borda),
-            ),
-            selected=dict(
-                marker=dict(opacity=1.0),
-                textfont=dict(color="#F8FAFC"),
-            ),
-            unselected=dict(
-                marker=dict(opacity=0.30),
-                textfont=dict(color="rgba(148, 163, 184, 0.65)"),
-            ),
-            yaxis="y1",
-            hovertemplate="Data: %{x}<br>Total: R$ %{y:,.2f}<br>Clique para filtrar esta data<extra></extra>",
-        )
+    bar_kwargs: Dict[str, Any] = dict(
+        x=datas,
+        y=df["valor_total"],
+        name="Gasto Total (R$)",
+        marker=dict(
+            color=cores_barras,
+            line=dict(color=cores_borda, width=larguras_borda),
+        ),
+        selected=dict(
+            marker=dict(opacity=1.0),
+            textfont=dict(color="#F8FAFC"),
+        ),
+        unselected=dict(
+            marker=dict(opacity=0.30),
+            textfont=dict(color="rgba(148, 163, 184, 0.65)"),
+        ),
+        yaxis="y1",
+        hovertemplate="Data: %{x}<br>Total: R$ %{y:,.2f}<br>Clique para filtrar esta data<extra></extra>",
     )
+    if indices_sel:
+        bar_kwargs["selectedpoints"] = indices_sel
+
+    fig = go.Figure()
+    fig.add_trace(go.Bar(**bar_kwargs))
     fig.add_trace(
         go.Scatter(
             x=datas,
