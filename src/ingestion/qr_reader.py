@@ -12,6 +12,8 @@ import numpy as np
 from PIL import Image, ImageOps
 
 MAX_QR_IMAGE_DIMENSION = 1200
+MAX_UPLOAD_SIZE_MB = 10
+MAX_UPLOAD_SIZE_BYTES = MAX_UPLOAD_SIZE_MB * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -119,6 +121,16 @@ def ler_qr_code_bytes(
     """Decodifica um QR Code a partir de bytes de imagem (upload ou câmera)."""
     if not image_bytes:
         return QRReadResult(sucesso=False, erro="Nenhuma imagem fornecida para leitura.")
+
+    if len(image_bytes) > MAX_UPLOAD_SIZE_BYTES:
+        tamanho_mb = len(image_bytes) / (1024 * 1024)
+        return QRReadResult(
+            sucesso=False,
+            erro=(
+                f"Arquivo muito grande ({tamanho_mb:.1f} MB). "
+                f"O limite máximo permitido é de {MAX_UPLOAD_SIZE_MB} MB."
+            ),
+        )
 
     try:
         imagem_original = Image.open(io.BytesIO(image_bytes))

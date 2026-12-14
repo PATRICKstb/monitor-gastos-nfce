@@ -5,7 +5,12 @@ from __future__ import annotations
 import pytest
 from PIL import Image
 
-from src.ingestion.qr_reader import MAX_QR_IMAGE_DIMENSION, redimensionar_imagem_para_qr
+from src.ingestion.qr_reader import (
+    MAX_QR_IMAGE_DIMENSION,
+    MAX_UPLOAD_SIZE_BYTES,
+    ler_qr_code_bytes,
+    redimensionar_imagem_para_qr,
+)
 from src.ingestion.sample_receipts import obter_notas_exemplo
 from src.ingestion.sefaz_scraper import SefazScrapingError, parsear_html_sefaz
 
@@ -21,6 +26,13 @@ def test_redimensionamento_qr_mantem_imagem_pequena() -> None:
     pequena = Image.new("RGB", (800, 600), color="white")
     resultado = redimensionar_imagem_para_qr(pequena)
     assert resultado.size == (800, 600)
+
+
+def test_ler_qr_rejeita_arquivo_acima_do_limite() -> None:
+    payload_grande = b"0" * (MAX_UPLOAD_SIZE_BYTES + 1)
+    resultado = ler_qr_code_bytes(payload_grande)
+    assert not resultado.sucesso
+    assert resultado.erro is not None and "10 MB" in resultado.erro
 
 
 def test_parser_html_sefaz_layout_svrs() -> None:

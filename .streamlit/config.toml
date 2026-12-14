@@ -1,0 +1,6 @@
+[server]
+# Limite máximo de upload por arquivo (em MB) — suficiente para fotos de celular sem desperdício de memória
+maxUploadSize = 10
+
+[browser]
+gatherUsageStats = false
