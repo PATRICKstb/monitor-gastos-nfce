@@ -27,10 +27,18 @@ def filtrar_itens(
     categorias: Optional[Sequence[str]] = None,
     data_inicio: Optional[str] = None,
     data_fim: Optional[str] = None,
+    saude_financeira_niveis: Optional[Sequence[int]] = None,
+    saude_biologica_niveis: Optional[Sequence[int]] = None,
+    subcategorias: Optional[Sequence[str]] = None,
+    datas_especificas: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Filtra itens por recorte ('mercado' vs 'geral'), categoria macro e intervalo de datas."""
+    """Filtra itens por recorte ('mercado' vs 'geral'), sidebar e filtros cruzados dos gráficos."""
     resultado: List[Dict[str, Any]] = []
-    categorias_set = set(categorias) if categorias else None
+    categorias_set = set(categorias) if categorias is not None else None
+    fin_set = {int(n) for n in saude_financeira_niveis} if saude_financeira_niveis else None
+    bio_set = {int(n) for n in saude_biologica_niveis} if saude_biologica_niveis else None
+    subcats_set = set(subcategorias) if subcategorias else None
+    datas_set = set(datas_especificas) if datas_especificas else None
 
     for item in itens:
         if recorte == "mercado":
@@ -44,15 +52,120 @@ def filtrar_itens(
         if categorias_set is not None and item.get("categoria_macro") not in categorias_set:
             continue
 
-        data_item = item.get("data_compra") or ""
+        data_item = str(item.get("data_compra") or "")
         if data_inicio and data_item < data_inicio:
             continue
         if data_fim and data_item > data_fim:
             continue
 
+        if fin_set is not None and int(item.get("saude_financeira") or 0) not in fin_set:
+            continue
+
+        if bio_set is not None:
+            bio_val = item.get("saude_biologica")
+            if bio_val is None or int(bio_val) not in bio_set:
+                continue
+
+        if subcats_set is not None and item.get("subcategoria") not in subcats_set:
+            continue
+
+        if datas_set is not None and data_item not in datas_set:
+            continue
+
         resultado.append(item)
 
     return resultado
+
+
+def aplicar_filtros_cruzados(
+    itens: Sequence[Dict[str, Any]],
+    filtros_cf: Dict[str, List[Any]],
+    *,
+    excluir_eixo: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Aplica filtros de clique (cross-filtering), podendo excluir o eixo do próprio gráfico.
+
+    Quando `excluir_eixo` é informado, o próprio gráfico mantém suas demais barras visíveis
+    (filtradas apenas pelos outros gráficos), permitindo trocar ou limpar a seleção estilo Power BI.
+    """
+    fin = None if excluir_eixo == "saude_financeira" else (filtros_cf.get("saude_financeira") or None)
+    bio = None if excluir_eixo == "saude_biologica" else (filtros_cf.get("saude_biologica") or None)
+    cats = None if excluir_eixo == "categoria_macro" else (filtros_cf.get("categoria_macro") or None)
+    subcats = None if excluir_eixo == "subcategoria" else (filtros_cf.get("subcategoria") or None)
+    datas = None if excluir_eixo == "data_compra" else (filtros_cf.get("data_compra") or None)
+
+    return filtrar_itens(
+        itens,
+        recorte="geral",
+        categorias=cats,
+        saude_financeira_niveis=fin,
+        saude_biologica_niveis=bio,
+        subcategorias=subcats,
+        datas_especificas=datas,
+    )
+
+
+def extrair_pontos_plotly(estado_widget: Any) -> List[Dict[str, Any]]:
+    """Extrai de forma segura a lista `selection.points` retornada por `st.plotly_chart`."""
+    if not estado_widget:
+        return []
+    selection = estado_widget.get("selection") if isinstance(estado_widget, dict) else getattr(estado_widget, "selection", None)
+    if not selection:
+        return []
+    points = selection.get("points") if isinstance(selection, dict) else getattr(selection, "points", None)
+    if not points:
+        return []
+    return [dict(p) if isinstance(p, dict) else {} for p in points]
+
+
+def extrair_filtros_selecao_plotly(
+    *,
+    estado_fin: Any = None,
+    estado_bio: Any = None,
+    estado_cat: Any = None,
+    estado_subcat: Any = None,
+    estado_tempo: Any = None,
+) -> Dict[str, List[Any]]:
+    """Converte o estado de seleção dos 5 gráficos Plotly em um dicionário de filtros ativos."""
+    rotulo_para_fin = {v: k for k, v in ROTULOS_FINANCEIRO.items()}
+    rotulo_para_bio = {v: k for k, v in ROTULOS_BIOLOGICO.items()}
+
+    def _extrair_niveis(estado: Any, mapa_rotulo: Dict[str, int]) -> List[int]:
+        niveis: List[int] = []
+        for p in extrair_pontos_plotly(estado):
+            custom = p.get("customdata")
+            nivel: Optional[int] = None
+            if isinstance(custom, (list, tuple)) and custom:
+                try:
+                    nivel = int(custom[0])
+                except (TypeError, ValueError):
+                    nivel = None
+            elif isinstance(custom, (int, float)):
+                nivel = int(custom)
+            if nivel is None:
+                y_val = str(p.get("y") or "")
+                nivel = mapa_rotulo.get(y_val)
+            if nivel in (1, 2, 3) and nivel not in niveis:
+                niveis.append(nivel)
+        return sorted(niveis)
+
+    def _extrair_campo_str(estado: Any, campo: str) -> List[str]:
+        valores: List[str] = []
+        for p in extrair_pontos_plotly(estado):
+            val = p.get(campo)
+            if val is not None:
+                texto = str(val).strip()
+                if texto and texto not in valores:
+                    valores.append(texto)
+        return valores
+
+    return {
+        "saude_financeira": _extrair_niveis(estado_fin, rotulo_para_fin),
+        "saude_biologica": _extrair_niveis(estado_bio, rotulo_para_bio),
+        "categoria_macro": _extrair_campo_str(estado_cat, "y"),
+        "subcategoria": _extrair_campo_str(estado_subcat, "y"),
+        "data_compra": sorted(_extrair_campo_str(estado_tempo, "x")),
+    }
 
 
 def calcular_media_ponderada(valores_e_pesos: Iterable[Tuple[float, float]]) -> Optional[float]:

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from src.analytics.metrics import (
+    aplicar_filtros_cruzados,
     calcular_metricas_dashboard,
     converter_media_para_score,
+    extrair_filtros_selecao_plotly,
     filtrar_itens,
     montar_resumo_agregado,
 )
@@ -221,3 +223,66 @@ def test_filtro_mercado_vs_geral_e_score() -> None:
     assert converter_media_para_score(1.0) == 100.0
     assert converter_media_para_score(2.0) == 50.0
     assert converter_media_para_score(3.0) == 0.0
+
+
+def test_cross_filtering_extracao_e_aplicacao_combinada() -> None:
+    estado_fin = {"selection": {"points": [{"y": "3 - Supérfluo", "customdata": [3]}]}}
+    estado_subcat = {"selection": {"points": [{"y": "Ultraprocessados"}]}}
+    estado_tempo = {"selection": {"points": [{"x": "2026-12-03"}]}}
+
+    filtros = extrair_filtros_selecao_plotly(
+        estado_fin=estado_fin,
+        estado_subcat=estado_subcat,
+        estado_tempo=estado_tempo,
+    )
+    assert filtros["saude_financeira"] == [3]
+    assert filtros["subcategoria"] == ["Ultraprocessados"]
+    assert filtros["data_compra"] == ["2026-12-03"]
+    assert filtros["saude_biologica"] == []
+
+    itens = [
+        _item(
+            item_id=1,
+            data="2026-12-03",
+            nome="Refrigerante 2L",
+            desc_norm="refrigerante 2l",
+            cat="Alimentação",
+            subcat="Ultraprocessados",
+            vunit=11.0,
+            vtotal=33.0,
+            fin=3,
+            bio=3,
+        ),
+        _item(
+            item_id=2,
+            data="2026-12-03",
+            nome="Banana Prata",
+            desc_norm="banana prata",
+            cat="Alimentação",
+            subcat="Hortifrúti",
+            vunit=8.0,
+            vtotal=8.0,
+            fin=1,
+            bio=1,
+        ),
+        _item(
+            item_id=3,
+            data="2026-11-18",
+            nome="Biscoito Recheado",
+            desc_norm="biscoito recheado",
+            cat="Alimentação",
+            subcat="Ultraprocessados",
+            vunit=5.0,
+            vtotal=10.0,
+            fin=3,
+            bio=3,
+        ),
+    ]
+
+    # Todos os filtros de clique combinados -> apenas item 1
+    filtrados_todos = aplicar_filtros_cruzados(itens, filtros)
+    assert [i["id"] for i in filtrados_todos] == [1]
+
+    # Excluindo o eixo 'data_compra' (para o próprio gráfico temporal manter todas as datas compatíveis) -> itens 1 e 3
+    filtrados_sem_data = aplicar_filtros_cruzados(itens, filtros, excluir_eixo="data_compra")
+    assert [i["id"] for i in filtrados_sem_data] == [1, 3]

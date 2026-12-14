@@ -1,11 +1,10 @@
-"""Componentes visuais e gráficos Plotly para o dashboard Streamlit."""
+"""Componentes visuais e gráficos Plotly (com suporte a cross-filtering) para o dashboard Streamlit."""
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 import pandas as pd
-import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
@@ -18,15 +17,14 @@ CORES_SAUDE = {
     "3 - Prejudicial": "#EF4444",
 }
 
-CORES_CATEGORIA = [
-    "#2563EB",
-    "#10B981",
-    "#F59E0B",
-    "#8B5CF6",
-    "#EC4899",
-    "#14B8A6",
-    "#64748B",
-]
+NIVEL_POR_ROTULO = {
+    "1 - Essencial": 1,
+    "2 - Questionável": 2,
+    "3 - Supérfluo": 3,
+    "1 - Benéfico": 1,
+    "2 - Neutro": 2,
+    "3 - Prejudicial": 3,
+}
 
 
 def formatar_brl(valor: float) -> str:
@@ -49,7 +47,7 @@ def descrever_nivel_saude(media: Optional[float]) -> str:
 
 
 def aplicar_estilos_customizados() -> None:
-    """Injeta CSS sutil para melhorar a legibilidade de cards e badges no Streamlit."""
+    """Injeta CSS sutil para melhorar a legibilidade de cards, badges e faixa de cross-filter."""
     st.markdown(
         """
         <style>
@@ -81,49 +79,108 @@ def aplicar_estilos_customizados() -> None:
             color: #D97706;
             border: 1px solid rgba(245, 158, 11, 0.35);
         }
+        .cf-chip {
+            display: inline-block;
+            padding: 3px 10px;
+            margin: 2px 6px 2px 0;
+            border-radius: 999px;
+            font-size: 0.82rem;
+            font-weight: 600;
+            background-color: rgba(37, 99, 235, 0.18);
+            color: #93C5FD;
+            border: 1px solid rgba(59, 130, 246, 0.45);
+        }
         </style>
         """,
         unsafe_allow_html=True,
     )
 
 
-def grafico_rosca_saude(
+def grafico_barras_saude(
     distribuicao_valor: Dict[str, float],
+    distribuicao_pct: Dict[str, float],
     titulo: str,
-    subtitulo_centro: str,
+    media: Optional[float],
+    niveis_selecionados: Optional[Iterable[int]] = None,
 ) -> go.Figure:
-    """Cria um gráfico de rosca Plotly para os níveis 1/2/3 de saúde financeira ou biológica."""
-    labels = list(distribuicao_valor.keys())
-    values = [float(v) for v in distribuicao_valor.values()]
-    colors = [CORES_SAUDE.get(lbl, "#64748B") for lbl in labels]
+    """Cria barras horizontais clicáveis (ordem fixa 1 -> 2 -> 3) para Saúde Financeira ou Biológica.
+
+    Usa um único trace `go.Bar` com `customdata` por barra para garantir eventos
+    `selection_mode='points'` 100% confiáveis no Streamlit.
+    """
+    selecionados_set = {int(n) for n in (niveis_selecionados or ())}
+    # Ordem 1 -> 2 -> 3 de cima para baixo (no eixo Y invertido ou array revertido)
+    labels_ordem = list(distribuicao_valor.keys())
+    labels_plot = list(reversed(labels_ordem))
+
+    values = [float(distribuicao_valor[lbl]) for lbl in labels_plot]
+    pcts = [float(distribuicao_pct.get(lbl, 0.0)) for lbl in labels_plot]
+    niveis = [NIVEL_POR_ROTULO.get(lbl, idx + 1) for idx, lbl in enumerate(labels_plot)]
+    cores = [CORES_SAUDE.get(lbl, "#64748B") for lbl in labels_plot]
+    textos = [f"{formatar_brl(v)} ({p:.1f}%)" for v, p in zip(values, pcts)]
+
+    if selecionados_set:
+        opacidades = [1.0 if n in selecionados_set else 0.30 for n in niveis]
+        larguras_borda = [2.5 if n in selecionados_set else 0.0 for n in niveis]
+        cores_borda = ["#FFFFFF" if n in selecionados_set else "rgba(0,0,0,0)" for n in niveis]
+    else:
+        opacidades = [0.95 for _ in niveis]
+        larguras_borda = [0.0 for _ in niveis]
+        cores_borda = ["rgba(0,0,0,0)" for _ in niveis]
+
+    max_val = max(values) if values else 0.0
+    subtitulo = (
+        f"Média ponderada: {media:.2f}/3,00 • Clique em uma barra para filtrar"
+        if media is not None
+        else "Clique em uma barra para filtrar"
+    )
 
     fig = go.Figure(
         data=[
-            go.Pie(
-                labels=labels,
-                values=values,
-                hole=0.58,
-                sort=False,
-                marker=dict(colors=colors, line=dict(color="rgba(255,255,255,0.6)", width=2)),
-                textinfo="percent",
-                hovertemplate="<b>%{label}</b><br>Valor: R$ %{value:,.2f}<br>Participação: %{percent}<extra></extra>",
+            go.Bar(
+                x=values,
+                y=labels_plot,
+                orientation="h",
+                customdata=[[n] for n in niveis],
+                text=textos,
+                textposition="outside",
+                cliponaxis=False,
+                marker=dict(
+                    color=cores,
+                    opacity=opacidades,
+                    line=dict(color=cores_borda, width=larguras_borda),
+                ),
+                selected=dict(
+                    marker=dict(opacity=1.0),
+                    textfont=dict(color="#F8FAFC"),
+                ),
+                unselected=dict(
+                    marker=dict(opacity=0.32),
+                    textfont=dict(color="rgba(148, 163, 184, 0.65)"),
+                ),
+                hovertemplate="<b>%{y}</b><br>Gasto: R$ %{x:,.2f}<br>Clique para filtrar<extra></extra>",
             )
         ]
     )
     fig.update_layout(
-        title=dict(text=titulo, x=0.0, font=dict(size=16)),
-        height=330,
-        margin=dict(t=50, b=20, l=10, r=10),
-        legend=dict(orientation="h", yanchor="bottom", y=-0.16, xanchor="center", x=0.5),
-        annotations=[
-            dict(
-                text=subtitulo_centro,
-                x=0.5,
-                y=0.5,
-                font_size=14,
-                showarrow=False,
-            )
-        ],
+        title=dict(
+            text=f"{titulo}<br><sup style='color:#94A3B8'>{subtitulo}</sup>",
+            x=0.0,
+            font=dict(size=15),
+        ),
+        height=310,
+        margin=dict(t=64, b=24, l=10, r=115),
+        xaxis=dict(
+            title="Gasto (R$)",
+            range=[0, max_val * 1.32] if max_val > 0 else [0, 10],
+        ),
+        yaxis=dict(
+            title="",
+            categoryorder="array",
+            categoryarray=labels_plot,
+        ),
+        showlegend=False,
+        clickmode="event+select",
     )
     return fig
 
@@ -133,54 +190,131 @@ def grafico_barras_horizontais(
     titulo: str,
     cor_principal: str = "#2563EB",
     top_n: int = 10,
+    selecionados: Optional[Iterable[str]] = None,
 ) -> go.Figure:
-    """Cria gráfico de barras horizontais ordenado por valor em R$."""
+    """Cria gráfico de barras horizontais clicável ordenado por valor em R$."""
+    selecionados_set = set(selecionados or ())
     pares = list(dados.items())[:top_n]
-    df = pd.DataFrame(pares, columns=["Categoria", "Valor"])
-    df = df.sort_values("Valor", ascending=True)
+    if not pares:
+        fig = go.Figure()
+        fig.update_layout(title=titulo, height=340)
+        return fig
 
-    fig = px.bar(
-        df,
-        x="Valor",
-        y="Categoria",
-        orientation="h",
-        text=df["Valor"].apply(formatar_brl),
-        title=titulo,
-        color_discrete_sequence=[cor_principal],
+    df = pd.DataFrame(pares, columns=["Categoria", "Valor"]).sort_values("Valor", ascending=True)
+    categorias = df["Categoria"].tolist()
+    valores = df["Valor"].tolist()
+
+    if selecionados_set:
+        opacidades = [1.0 if c in selecionados_set else 0.30 for c in categorias]
+        larguras_borda = [2.5 if c in selecionados_set else 0.0 for c in categorias]
+        cores_borda = ["#FFFFFF" if c in selecionados_set else "rgba(0,0,0,0)" for c in categorias]
+    else:
+        opacidades = [0.92 for _ in categorias]
+        larguras_borda = [0.0 for _ in categorias]
+        cores_borda = ["rgba(0,0,0,0)" for _ in categorias]
+
+    max_val = max(valores) if valores else 0.0
+
+    fig = go.Figure(
+        data=[
+            go.Bar(
+                x=valores,
+                y=categorias,
+                orientation="h",
+                text=[formatar_brl(v) for v in valores],
+                textposition="outside",
+                cliponaxis=False,
+                marker=dict(
+                    color=cor_principal,
+                    opacity=opacidades,
+                    line=dict(color=cores_borda, width=larguras_borda),
+                ),
+                selected=dict(
+                    marker=dict(opacity=1.0),
+                    textfont=dict(color="#F8FAFC"),
+                ),
+                unselected=dict(
+                    marker=dict(opacity=0.32),
+                    textfont=dict(color="rgba(148, 163, 184, 0.65)"),
+                ),
+                hovertemplate="<b>%{y}</b><br>Gasto: R$ %{x:,.2f}<br>Clique para filtrar<extra></extra>",
+            )
+        ]
     )
-    fig.update_traces(textposition="outside", cliponaxis=False)
     fig.update_layout(
+        title=dict(
+            text=f"{titulo}<br><sup style='color:#94A3B8'>Clique em uma barra para filtrar</sup>",
+            x=0.0,
+            font=dict(size=15),
+        ),
         height=350,
-        margin=dict(t=50, b=20, l=10, r=60),
-        xaxis_title="Gasto (R$)",
-        yaxis_title="",
+        margin=dict(t=64, b=24, l=10, r=85),
+        xaxis=dict(
+            title="Gasto (R$)",
+            range=[0, max_val * 1.25] if max_val > 0 else [0, 10],
+        ),
+        yaxis=dict(
+            title="",
+            categoryorder="array",
+            categoryarray=categorias,
+        ),
         showlegend=False,
+        clickmode="event+select",
     )
     return fig
 
 
-def grafico_evolucao_temporal(evolucao: Sequence[Dict[str, Any]]) -> go.Figure:
-    """Plota evolução de gastos (barras) e scores Financeiro/Biológico (linhas 0-100)."""
+def grafico_evolucao_temporal(
+    evolucao: Sequence[Dict[str, Any]],
+    datas_selecionadas: Optional[Iterable[str]] = None,
+) -> go.Figure:
+    """Plota evolução temporal clicável (barras de gasto + linhas de score Financeiro/Biológico)."""
     df = pd.DataFrame(evolucao)
+    selecionadas_set = set(datas_selecionadas or ())
+    datas = df["data_compra"].tolist()
+
+    if selecionadas_set:
+        cores_barras = [
+            "rgba(37, 99, 235, 0.88)" if d in selecionadas_set else "rgba(37, 99, 235, 0.22)"
+            for d in datas
+        ]
+        larguras_borda = [2.5 if d in selecionadas_set else 0.0 for d in datas]
+        cores_borda = ["#FFFFFF" if d in selecionadas_set else "rgba(0,0,0,0)" for d in datas]
+    else:
+        cores_barras = ["rgba(37, 99, 235, 0.45)" for _ in datas]
+        larguras_borda = [0.0 for _ in datas]
+        cores_borda = ["rgba(0,0,0,0)" for _ in datas]
 
     fig = go.Figure()
     fig.add_trace(
         go.Bar(
-            x=df["data_compra"],
+            x=datas,
             y=df["valor_total"],
             name="Gasto Total (R$)",
-            marker_color="rgba(37, 99, 235, 0.35)",
+            marker=dict(
+                color=cores_barras,
+                line=dict(color=cores_borda, width=larguras_borda),
+            ),
+            selected=dict(
+                marker=dict(opacity=1.0),
+                textfont=dict(color="#F8FAFC"),
+            ),
+            unselected=dict(
+                marker=dict(opacity=0.30),
+                textfont=dict(color="rgba(148, 163, 184, 0.65)"),
+            ),
             yaxis="y1",
-            hovertemplate="Data: %{x}<br>Total: R$ %{y:,.2f}<extra></extra>",
+            hovertemplate="Data: %{x}<br>Total: R$ %{y:,.2f}<br>Clique para filtrar esta data<extra></extra>",
         )
     )
     fig.add_trace(
         go.Scatter(
-            x=df["data_compra"],
+            x=datas,
             y=df["score_financeiro"],
             name="Score Financeiro (0-100)",
             mode="lines+markers",
             line=dict(color="#10B981", width=3),
+            marker=dict(size=9),
             yaxis="y2",
             hovertemplate="Data: %{x}<br>Score Financeiro: %{y:.1f}/100<extra></extra>",
         )
@@ -188,11 +322,12 @@ def grafico_evolucao_temporal(evolucao: Sequence[Dict[str, Any]]) -> go.Figure:
     if df["score_biologico"].notna().any():
         fig.add_trace(
             go.Scatter(
-                x=df["data_compra"],
+                x=datas,
                 y=df["score_biologico"],
                 name="Score Biológico (0-100)",
                 mode="lines+markers",
                 line=dict(color="#F59E0B", width=3, dash="dot"),
+                marker=dict(size=9),
                 yaxis="y2",
                 connectgaps=True,
                 hovertemplate="Data: %{x}<br>Score Biológico: %{y:.1f}/100<extra></extra>",
@@ -200,12 +335,19 @@ def grafico_evolucao_temporal(evolucao: Sequence[Dict[str, Any]]) -> go.Figure:
         )
 
     fig.update_layout(
-        title="Evolução Temporal — Gastos vs. Scores de Saúde (0 a 100)",
-        height=360,
-        margin=dict(t=50, b=30, l=10, r=10),
+        title=dict(
+            text="Evolução Temporal — Gastos vs. Scores de Saúde (0 a 100)<br>"
+            "<sup style='color:#94A3B8'>Clique em uma data/barra para filtrar o dashboard</sup>",
+            x=0.0,
+            font=dict(size=15),
+        ),
+        height=370,
+        margin=dict(t=72, b=30, l=10, r=10),
+        xaxis=dict(type="category"),
         yaxis=dict(title="Gasto (R$)", side="left"),
         yaxis2=dict(title="Score (0–100)", side="right", overlaying="y", range=[0, 105]),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+        clickmode="event+select",
     )
     return fig
 
