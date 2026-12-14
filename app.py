@@ -195,31 +195,34 @@ def main() -> None:
         m_fin = metricas["media_saude_financeira"]
         s_fin = metricas["score_financeiro_100"]
         st.metric(
-            label="Saúde Financeira (1=Ótimo · 3=Supérfluo)",
+            label="Saúde Financeira (1–3)",
             value=f"{m_fin:.2f} / 3,00" if metricas["total_itens"] else "—",
             delta=f"Score {s_fin:.0f}/100 • {descrever_nivel_saude(m_fin if metricas['total_itens'] else None)}",
             delta_color="normal" if (s_fin or 0) >= 60 else "inverse",
+            help="Escala ponderada pelo valor gasto: 1 = Essencial, 2 = Questionável, 3 = Supérfluo.",
         )
     with k3:
         m_bio = metricas["media_saude_biologica"]
         s_bio = metricas["score_biologico_100"]
         st.metric(
-            label="Saúde Biológica / Nutricional",
+            label="Saúde Biológica (1–3)",
             value=f"{m_bio:.2f} / 3,00" if m_bio is not None else "N/A",
             delta=(
-                f"Score {s_bio:.0f}/100 • {metricas['itens_biologia_na']} item(ns) N/A ignorado(s)"
+                f"Score {s_bio:.0f}/100 • {metricas['itens_biologia_na']} N/A"
                 if m_bio is not None
-                else f"Todos os {metricas['itens_biologia_na']} itens são N/A"
+                else f"{metricas['itens_biologia_na']} item(ns) N/A"
             ),
             delta_color="normal" if (s_bio or 0) >= 60 else "inverse",
+            help="Escala nutricional ponderada: 1 = Benéfico, 2 = Neutro, 3 = Prejudicial. Itens N/A (NULL) são sempre ignorados.",
         )
     with k4:
         eco = metricas["economia_cache"]
         st.metric(
             label="Economia do Cache (Fase 1)",
             value=f"{eco['taxa_cache_hit_pct']:.1f}% hits",
-            delta=f"{eco['total_cache_hits']} reutilizados • ~{eco['tokens_economizados_estimados']} tokens poupados",
+            delta=f"{eco['total_cache_hits']} hits • ~{eco['tokens_economizados_estimados']} tokens",
             delta_color="off",
+            help="Itens reaproveitados da tabela cache_produtos com custo zero de tokens.",
         )
 
     st.divider()

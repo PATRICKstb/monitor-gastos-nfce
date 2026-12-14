@@ -103,6 +103,7 @@ def grafico_rosca_saude(
                 labels=labels,
                 values=values,
                 hole=0.58,
+                sort=False,
                 marker=dict(colors=colors, line=dict(color="rgba(255,255,255,0.6)", width=2)),
                 textinfo="percent",
                 hovertemplate="<b>%{label}</b><br>Valor: R$ %{value:,.2f}<br>Participação: %{percent}<extra></extra>",
