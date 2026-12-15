@@ -18,6 +18,7 @@ requests>=2.32.0
 beautifulsoup4>=4.12.3
 lxml>=5.3.0
 opencv-python-headless>=4.10.0
+zxing-cpp>=2.2.0
 Pillow>=10.4.0
 
 # Testes automatizados

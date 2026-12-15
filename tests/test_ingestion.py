@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 
+import cv2
 import httpx
+import numpy as np
 import pytest
 from PIL import Image
 
 from src.ai.categorizer import CategorizadorProdutos
 from src.database.db import DatabaseManager
+from src.ingestion import qr_reader
 from src.ingestion.qr_reader import (
     MAX_QR_IMAGE_DIMENSION,
     MAX_UPLOAD_SIZE_BYTES,
@@ -44,6 +48,58 @@ def test_ler_qr_rejeita_arquivo_acima_do_limite() -> None:
     resultado = ler_qr_code_bytes(payload_grande)
     assert not resultado.sucesso
     assert resultado.erro is not None and "10 MB" in resultado.erro
+
+
+def _gerar_imagem_qr_degradada_bytes(url: str) -> bytes:
+    """Simula captura de webcam 640x480 com QR denso de NFC-e, baixo contraste, desfoque e ruído."""
+    import zxingcpp
+
+    barcode = zxingcpp.create_barcode(url, zxingcpp.BarcodeFormat.QRCode)
+    qr_array = np.array(zxingcpp.write_barcode_to_image(barcode, scale=5), dtype=np.uint8)
+
+    # Coloca o QR em um quadro 640x480 (simulando foto de webcam — não deve ser encolhido!)
+    canvas = np.full((480, 640), 215, dtype=np.uint8)
+    h, w = qr_array.shape[:2]
+    y0 = (480 - h) // 2
+    x0 = (640 - w) // 2
+    canvas[y0 : y0 + h, x0 : x0 + w] = qr_array
+
+    # Simula baixa iluminação/baixo contraste + leve desfoque + ruído determinístico
+    baixo_contraste = np.clip(canvas.astype(np.float32) * 0.42 + 65.0, 0, 255).astype(np.uint8)
+    desfocado = cv2.GaussianBlur(baixo_contraste, (3, 3), 0.7)
+    rng = np.random.default_rng(42)
+    ruido = rng.normal(0, 6.0, desfocado.shape)
+    degradada = np.clip(desfocado.astype(np.float32) + ruido, 0, 255).astype(np.uint8)
+
+    buf = io.BytesIO()
+    Image.fromarray(degradada, mode="L").convert("RGB").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_ler_qr_denso_com_baixo_contraste_ruido_e_desfoque() -> None:
+    url_nfce = (
+        "https://www.sefaz.rs.gov.br/NFCE/NFCE-COM.aspx?"
+        "p=43261293015006000113650010001045211000452110|2|1|1|8A9B0C1D2E3F"
+    )
+    img_bytes = _gerar_imagem_qr_degradada_bytes(url_nfce)
+
+    resultado = ler_qr_code_bytes(img_bytes)
+    assert resultado.sucesso, f"Falha ao decodificar QR degradado: {resultado.erro}"
+    assert resultado.conteudo == url_nfce
+    assert resultado.dimensoes_originais == (640, 480)
+    assert resultado.dimensoes_processadas == (640, 480)  # Webcam 640x480 nunca é encolhida!
+
+
+def test_ler_qr_fallback_opencv_sem_zxing(monkeypatch: pytest.MonkeyPatch) -> None:
+    url_nfce = "https://www.sefaz.rs.gov.br/NFCE/NFCE-COM.aspx?p=43261200000000000000650010000000011000000010"
+    img_bytes = _gerar_imagem_qr_degradada_bytes(url_nfce)
+
+    # Força o caminho de fallback do OpenCV simulando zxing-cpp ausente
+    monkeypatch.setattr(qr_reader, "zxingcpp", None)
+    resultado = ler_qr_code_bytes(img_bytes)
+    assert resultado.sucesso, f"Fallback OpenCV falhou em QR degradado: {resultado.erro}"
+    assert resultado.conteudo == url_nfce
+    assert resultado.metodo is not None and resultado.metodo.startswith("opencv_")
 
 
 def test_parser_html_sefaz_layout_svrs() -> None:
