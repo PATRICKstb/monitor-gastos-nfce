@@ -1,5 +1,6 @@
 # 🧾 Monitor Inteligente de Gastos (NFC-e)
 
+Desenvolvido com apoio de IA (Antigravity), com foco em arquitetura limpa, validação de dados e testes automatizados
 
 Aplicação completa em Python para leitura de cupons fiscais eletrônicos (**NFC-e / SEFAZ-RS**), categorização automática de itens via **Google Gemini (`google-genai`)** com **Structured Outputs (Pydantic)**, armazenamento histórico local em **SQLite** e geração de feedbacks visuais e textuais sobre a **Saúde Financeira** e a **Saúde Biológica/Nutricional** das compras.
 
