@@ -1,5 +1,7 @@
 # 🧾 Monitor Inteligente de Gastos (NFC-e)
 
+100% vibecodado
+
 Aplicação completa em Python para leitura de cupons fiscais eletrônicos (**NFC-e / SEFAZ-RS**), categorização automática de itens via **Google Gemini (`google-genai`)** com **Structured Outputs (Pydantic)**, armazenamento histórico local em **SQLite** e geração de feedbacks visuais e textuais sobre a **Saúde Financeira** e a **Saúde Biológica/Nutricional** das compras.
 
 A tela principal destaca imediatamente o recorte de **Mercado (Financeiro + Nutricional)**, enquanto a arquitetura de dados suporta todos os gastos cotidianos (**Farmácia, Higiene & Limpeza, Lazer, Casa, Eletrônicos e Outros**) com **filtro global de período** e **cross-filtering múltiplo estilo Power BI (lógica E / AND)** com chips individuais removíveis **`✕`**.
