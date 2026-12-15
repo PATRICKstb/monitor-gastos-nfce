@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from src.config import DEFAULT_GEMINI_MODEL, ESTIMATED_TOKENS_PER_CACHED_ITEM
+from src.ai.gemini_client import executar_interacao_com_resiliencia
+from src.config import (
+    DEFAULT_GEMINI_FALLBACK_MODELS,
+    DEFAULT_GEMINI_MODEL,
+    ESTIMATED_TOKENS_PER_CACHED_ITEM,
+)
 from src.database.db import DatabaseManager, normalizar_descricao
 from src.models.schemas import (
     ItemCategorizado,
@@ -342,6 +348,7 @@ class ResultadoIngestaoNota:
     tokens_totais: int
     tokens_economizados_estimados: int
     duplicada: bool = False
+    usou_fallback: bool = False
     mensagem: str = ""
 
 
@@ -353,14 +360,22 @@ class CategorizadorProdutos:
         db: DatabaseManager,
         api_key: str = "",
         model: str = DEFAULT_GEMINI_MODEL,
+        fallback_models: Sequence[str] = DEFAULT_GEMINI_FALLBACK_MODELS,
         usar_mock: bool = False,
         genai_client: Any = None,
+        max_retries: int = 2,
+        base_delay_seconds: float = 1.5,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.db = db
         self.api_key = (api_key or "").strip()
         self.model = model or DEFAULT_GEMINI_MODEL
+        self.fallback_models = tuple(fallback_models)
         self.usar_mock = usar_mock or (not self.api_key and genai_client is None)
         self._client = genai_client
+        self.max_retries = max_retries
+        self.base_delay_seconds = base_delay_seconds
+        self._sleep_fn = sleep_fn
 
     def _obter_cliente_gemini(self) -> Any:
         if self._client is None:
@@ -372,8 +387,8 @@ class CategorizadorProdutos:
     def _chamar_gemini_lote(
         self,
         descricoes_ineditas: Sequence[str],
-    ) -> Tuple[List[ItemCategorizado], int, int, int]:
-        """Envia TODOS os itens inéditos da nota em uma única requisição (Structured Output)."""
+    ) -> Tuple[List[ItemCategorizado], str, int, int, int]:
+        """Envia TODOS os itens inéditos da nota em uma única requisição com retry e fallback."""
         client = self._obter_cliente_gemini()
         payload_itens = json.dumps(list(descricoes_ineditas), ensure_ascii=False, indent=2)
         prompt = (
@@ -382,20 +397,21 @@ class CategorizadorProdutos:
             f"Itens inéditos:\n{payload_itens}"
         )
 
-        interaction = client.interactions.create(
-            model=self.model,
+        interaction, modelo_efetivo = executar_interacao_com_resiliencia(
+            client=client,
+            modelo_principal=self.model,
+            fallback_models=self.fallback_models,
             system_instruction=SYSTEM_PROMPT_FASE1,
-            input=prompt,
-            store=False,
+            input_text=prompt,
             response_format={
                 "type": "text",
                 "mime_type": "application/json",
                 "schema": LoteCategorizacaoResponse.model_json_schema(),
             },
+            max_retries=self.max_retries,
+            base_delay_seconds=self.base_delay_seconds,
+            sleep_fn=self._sleep_fn,
         )
-
-        if not interaction.output_text:
-            raise RuntimeError("A API do Gemini retornou resposta vazia na categorização em lote.")
 
         resposta = LoteCategorizacaoResponse.model_validate_json(interaction.output_text)
 
@@ -403,7 +419,7 @@ class CategorizadorProdutos:
         tokens_in = int(getattr(usage, "total_input_tokens", 0) or 0)
         tokens_out = int(getattr(usage, "total_output_tokens", 0) or 0)
         tokens_totais = int(getattr(usage, "total_tokens", 0) or (tokens_in + tokens_out))
-        return resposta.itens, tokens_in, tokens_out, tokens_totais
+        return resposta.itens, modelo_efetivo, tokens_in, tokens_out, tokens_totais
 
     def processar_nota(self, nota: NotaExtraida) -> ResultadoIngestaoNota:
         """Executa o pipeline completo da Fase 1 para uma nota fiscal."""
@@ -443,6 +459,8 @@ class CategorizadorProdutos:
         modo_usado = "cache"
         modelo_usado = "cache-local"
 
+        usou_fallback = False
+
         if ineditos_por_norm:
             lista_bruta_ineditos = list(ineditos_por_norm.values())
             if self.usar_mock:
@@ -451,10 +469,10 @@ class CategorizadorProdutos:
                 categorizados = [categorizar_item_mock(desc) for desc in lista_bruta_ineditos]
             else:
                 modo_usado = "gemini"
-                modelo_usado = self.model
-                categorizados, tokens_in, tokens_out, tokens_totais = self._chamar_gemini_lote(
+                categorizados, modelo_usado, tokens_in, tokens_out, tokens_totais = self._chamar_gemini_lote(
                     lista_bruta_ineditos
                 )
+                usou_fallback = modelo_usado != self.model
 
             # Reconcilia resposta do lote com cada chave normalizada
             mapa_resposta = {normalizar_descricao(c.descricao_original): c for c in categorizados}
@@ -531,9 +549,10 @@ class CategorizadorProdutos:
             tokens_economizados_estimados=tokens_economizados,
         )
 
+        fallback_txt = f" via fallback `{modelo_usado}`" if usou_fallback else ""
         msg = (
             f"Nota de '{nota.estabelecimento}' salva ({len(nota.itens)} itens: "
-            f"{cache_hits_efetivos} via cache, {len(ineditos_por_norm)} inéditos via {modo_usado})."
+            f"{cache_hits_efetivos} via cache, {len(ineditos_por_norm)} inéditos via {modo_usado}{fallback_txt})."
         )
         return ResultadoIngestaoNota(
             nota_id=nota_id,
@@ -548,5 +567,6 @@ class CategorizadorProdutos:
             tokens_totais=tokens_totais,
             tokens_economizados_estimados=tokens_economizados,
             duplicada=False,
+            usou_fallback=usou_fallback,
             mensagem=msg,
         )

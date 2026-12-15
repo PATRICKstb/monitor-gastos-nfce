@@ -10,6 +10,7 @@ import streamlit as st
 
 from src.ai.advisor import GeradorParecerAnalitico
 from src.ai.categorizer import CategorizadorProdutos
+from src.ai.gemini_client import GeminiResilientError, montar_fila_modelos
 from src.analytics.metrics import (
     ROTULOS_BIOLOGICO,
     ROTULOS_FINANCEIRO,
@@ -21,7 +22,7 @@ from src.analytics.metrics import (
     filtrar_itens,
     montar_resumo_agregado,
 )
-from src.config import load_settings
+from src.config import SUPPORTED_GEMINI_MODELS, load_settings
 from src.database.db import DatabaseManager
 from src.ingestion.sample_receipts import obter_notas_exemplo
 from src.ui.components import (
@@ -152,6 +153,21 @@ def main() -> None:
     )
     usar_mock = forcar_mock or not bool(api_key_efetiva)
 
+    opcoes_modelo = montar_fila_modelos(
+        settings.gemini_model,
+        (*settings.gemini_fallback_models, *SUPPORTED_GEMINI_MODELS),
+    )
+    with st.sidebar.expander("⚙️ Modelo Gemini & Fallback", expanded=False):
+        modelo_selecionado = st.selectbox(
+            "Modelo principal (em sessão)",
+            options=opcoes_modelo,
+            index=0,
+            key="select_gemini_model",
+            help="Troque o modelo sem editar o .env. Em caso de erro 503/429, os demais modelos entram automaticamente como fallback.",
+        )
+        fallbacks_efetivos = [m for m in montar_fila_modelos(modelo_selecionado, (*settings.gemini_fallback_models, *SUPPORTED_GEMINI_MODELS)) if m != modelo_selecionado]
+        st.caption(f"Fallback automático: `{' → '.join(fallbacks_efetivos)}`")
+
     if usar_mock:
         st.sidebar.markdown(
             '<span class="badge-mode badge-mock">🧪 Modo Demonstração (Mock)</span>',
@@ -159,20 +175,22 @@ def main() -> None:
         )
     else:
         st.sidebar.markdown(
-            f'<span class="badge-mode badge-gemini">✨ Gemini API ({settings.gemini_model})</span>',
+            f'<span class="badge-mode badge-gemini">✨ Gemini API ({modelo_selecionado})</span>',
             unsafe_allow_html=True,
         )
 
     categorizador = CategorizadorProdutos(
         db=db,
         api_key=api_key_efetiva,
-        model=settings.gemini_model,
+        model=modelo_selecionado,
+        fallback_models=fallbacks_efetivos,
         usar_mock=usar_mock,
     )
     advisor = GeradorParecerAnalitico(
         db=db,
         api_key=api_key_efetiva,
-        model=settings.gemini_model,
+        model=modelo_selecionado,
+        fallback_models=fallbacks_efetivos,
         usar_mock=usar_mock,
     )
 
@@ -249,9 +267,17 @@ def main() -> None:
                 width="stretch",
             ):
                 with st.spinner("Importando e categorizando notas de exemplo..."):
-                    for nota_ex in obter_notas_exemplo():
-                        categorizador.processar_nota(nota_ex)
-                st.rerun()
+                    try:
+                        for nota_ex in obter_notas_exemplo():
+                            categorizador.processar_nota(nota_ex)
+                        st.rerun()
+                    except GeminiResilientError as exc:
+                        st.error(str(exc))
+                    except Exception:
+                        st.error(
+                            "Ocorreu uma falha inesperada ao processar as notas de exemplo. "
+                            "Tente novamente em instantes ou ative o Modo Demonstração (Mock) na barra lateral."
+                        )
         return
 
     # 1) Base filtrada pelos controles da sidebar (Mercado vs Geral, Categorias, Datas)
@@ -561,16 +587,26 @@ def main() -> None:
         with col_info:
             st.info(
                 f"Recorte ativo: **{recorte_efetivo_label}** • Modo: "
-                f"**{'Mock Analítico (0 tokens)' if usar_mock else f'Gemini API ({settings.gemini_model})'}**"
+                f"**{'Mock Analítico (0 tokens)' if usar_mock else f'Gemini API ({modelo_selecionado})'}**"
             )
 
         if gerar_clicado:
             with st.spinner("Gerando diagnóstico financeiro e nutricional sobre o JSON agregado..."):
                 try:
-                    advisor.gerar_parecer(resumo_agregado)
-                    st.success("Parecer analítico atualizado e salvo no histórico!")
-                except Exception as exc:
-                    st.error(f"Erro ao gerar parecer via Gemini API: {exc}")
+                    _, meta_fb = advisor.gerar_parecer(resumo_agregado)
+                    if meta_fb.get("usou_fallback"):
+                        st.success(
+                            f"Parecer analítico atualizado via fallback automático (`{meta_fb['modelo']}`)!"
+                        )
+                    else:
+                        st.success("Parecer analítico atualizado e salvo no histórico!")
+                except GeminiResilientError as exc:
+                    st.error(str(exc))
+                except Exception:
+                    st.error(
+                        "Não foi possível gerar o parecer analítico no momento. "
+                        "Tente novamente em instantes ou alterne para o Modo Demonstração (Mock)."
+                    )
 
         ultimo_fb = db.obter_ultimo_feedback(recorte_efetivo_label)
         if ultimo_fb:

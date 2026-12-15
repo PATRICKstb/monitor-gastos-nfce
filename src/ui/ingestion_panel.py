@@ -7,6 +7,7 @@ from typing import List
 import streamlit as st
 
 from src.ai.categorizer import CategorizadorProdutos, ResultadoIngestaoNota
+from src.ai.gemini_client import GeminiResilientError
 from src.ingestion.qr_reader import ler_qr_code_bytes
 from src.ingestion.sample_receipts import obter_mapa_notas_exemplo, obter_notas_exemplo
 from src.ingestion.sefaz_scraper import SefazScrapingError, extrair_nota_da_url
@@ -20,9 +21,11 @@ def _exibir_feedback_ingestao(resultados: List[ResultadoIngestaoNota]) -> None:
         total_itens = sum(r.itens_total for r in novos)
         total_hits = sum(r.cache_hits for r in novos)
         total_llm = sum(r.itens_enviados_llm for r in novos)
+        fallbacks = sorted({r.modelo for r in novos if r.usou_fallback})
+        extra_fb = f" • fallback: {', '.join(fallbacks)}" if fallbacks else ""
         st.sidebar.success(
             f"{len(novos)} nota(s) importada(s) ({total_itens} itens: "
-            f"{total_hits} via cache, {total_llm} inéditos)."
+            f"{total_hits} via cache, {total_llm} inéditos{extra_fb})."
         )
     if duplicados:
         st.sidebar.info(f"{len(duplicados)} nota(s) ignorada(s) por já existirem no histórico.")
@@ -62,10 +65,13 @@ def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
                         res = categorizador.processar_nota(nota)
                         _exibir_feedback_ingestao([res])
                         houve_alteracao = not res.duplicada
-                    except SefazScrapingError as exc:
+                    except (SefazScrapingError, GeminiResilientError) as exc:
                         st.error(str(exc))
-                    except Exception as exc:
-                        st.error(f"Erro ao categorizar nota: {exc}")
+                    except Exception:
+                        st.error(
+                            "Falha inesperada ao categorizar a nota. "
+                            "Tente novamente em instantes ou ative o Modo Demonstração (Mock)."
+                        )
 
     with aba_url:
         st.caption("Plano B: cole a URL pública da consulta NFC-e (SEFAZ-RS / SVRS).")
@@ -84,10 +90,13 @@ def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
                         res = categorizador.processar_nota(nota)
                         _exibir_feedback_ingestao([res])
                         houve_alteracao = not res.duplicada
-                    except SefazScrapingError as exc:
+                    except (SefazScrapingError, GeminiResilientError) as exc:
                         st.error(str(exc))
-                    except Exception as exc:
-                        st.error(f"Erro ao processar URL: {exc}")
+                    except Exception:
+                        st.error(
+                            "Falha inesperada ao processar a URL. "
+                            "Tente novamente em instantes ou ative o Modo Demonstração (Mock)."
+                        )
 
     with aba_ex:
         st.caption("Plano B offline: carregue notas realistas para testar cache, gráficos e IA.")
@@ -97,8 +106,13 @@ def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
                     resultados = [categorizador.processar_nota(n) for n in obter_notas_exemplo()]
                     _exibir_feedback_ingestao(resultados)
                     houve_alteracao = any(not r.duplicada for r in resultados)
-                except Exception as exc:
-                    st.error(f"Erro ao processar notas de exemplo: {exc}")
+                except GeminiResilientError as exc:
+                    st.error(str(exc))
+                except Exception:
+                    st.error(
+                        "Falha inesperada ao processar as notas de exemplo. "
+                        "Tente novamente em instantes ou ative o Modo Demonstração (Mock)."
+                    )
 
         mapa_exemplos = obter_mapa_notas_exemplo()
         escolha = st.selectbox(
@@ -112,7 +126,12 @@ def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
                     res = categorizador.processar_nota(mapa_exemplos[escolha])
                     _exibir_feedback_ingestao([res])
                     houve_alteracao = not res.duplicada
-                except Exception as exc:
-                    st.error(f"Erro ao importar nota: {exc}")
+                except GeminiResilientError as exc:
+                    st.error(str(exc))
+                except Exception:
+                    st.error(
+                        "Falha inesperada ao importar a nota selecionada. "
+                        "Tente novamente em instantes ou ative o Modo Demonstração (Mock)."
+                    )
 
     return houve_alteracao

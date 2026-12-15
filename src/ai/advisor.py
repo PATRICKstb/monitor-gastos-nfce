@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Tuple
+import time
+from typing import Any, Callable, Dict, List, Sequence, Tuple
 
-from src.config import DEFAULT_GEMINI_MODEL
+from src.ai.gemini_client import executar_interacao_com_resiliencia
+from src.config import DEFAULT_GEMINI_FALLBACK_MODELS, DEFAULT_GEMINI_MODEL
 from src.database.db import DatabaseManager
 from src.models.schemas import ParecerAnaliticoIA, ResumoAgregadoIA
 
@@ -108,21 +110,29 @@ def gerar_parecer_mock(resumo: ResumoAgregadoIA) -> ParecerAnaliticoIA:
 
 
 class GeradorParecerAnalitico:
-    """Executa a Fase 2 da IA enviando apenas o JSON compacto agregado."""
+    """Executa a Fase 2 da IA enviando apenas o JSON compacto agregado com retry e fallback."""
 
     def __init__(
         self,
         db: DatabaseManager,
         api_key: str = "",
         model: str = DEFAULT_GEMINI_MODEL,
+        fallback_models: Sequence[str] = DEFAULT_GEMINI_FALLBACK_MODELS,
         usar_mock: bool = False,
         genai_client: Any = None,
+        max_retries: int = 2,
+        base_delay_seconds: float = 1.5,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.db = db
         self.api_key = (api_key or "").strip()
         self.model = model or DEFAULT_GEMINI_MODEL
+        self.fallback_models = tuple(fallback_models)
         self.usar_mock = usar_mock or (not self.api_key and genai_client is None)
         self._client = genai_client
+        self.max_retries = max_retries
+        self.base_delay_seconds = base_delay_seconds
+        self._sleep_fn = sleep_fn
 
     def _obter_cliente_gemini(self) -> Any:
         if self._client is None:
@@ -137,6 +147,7 @@ class GeradorParecerAnalitico:
         tokens_in = 0
         tokens_out = 0
         tokens_totais = 0
+        usou_fallback = False
 
         if self.usar_mock:
             modo = "mock"
@@ -144,26 +155,28 @@ class GeradorParecerAnalitico:
             parecer = gerar_parecer_mock(resumo)
         else:
             modo = "gemini"
-            modelo = self.model
             client = self._obter_cliente_gemini()
             prompt = (
                 "Analise o resumo agregado de compras abaixo e gere um parecer objetivo, prático e "
                 "acionável dividido em Saúde Financeira e Saúde Biológica/Nutricional.\n\n"
                 f"JSON agregado:\n{resumo_json}"
             )
-            interaction = client.interactions.create(
-                model=self.model,
+            interaction, modelo = executar_interacao_com_resiliencia(
+                client=client,
+                modelo_principal=self.model,
+                fallback_models=self.fallback_models,
                 system_instruction=SYSTEM_PROMPT_FASE2,
-                input=prompt,
-                store=False,
+                input_text=prompt,
                 response_format={
                     "type": "text",
                     "mime_type": "application/json",
                     "schema": ParecerAnaliticoIA.model_json_schema(),
                 },
+                max_retries=self.max_retries,
+                base_delay_seconds=self.base_delay_seconds,
+                sleep_fn=self._sleep_fn,
             )
-            if not interaction.output_text:
-                raise RuntimeError("A API do Gemini retornou resposta vazia na geração do parecer analítico.")
+            usou_fallback = modelo != self.model
 
             parecer = ParecerAnaliticoIA.model_validate_json(interaction.output_text)
             usage = getattr(interaction, "usage", None)
@@ -196,6 +209,7 @@ class GeradorParecerAnalitico:
         meta = {
             "modo": modo,
             "modelo": modelo,
+            "usou_fallback": usou_fallback,
             "tokens_entrada": tokens_in,
             "tokens_saida": tokens_out,
             "tokens_totais": tokens_totais,
