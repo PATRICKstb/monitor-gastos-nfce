@@ -10,8 +10,13 @@ from typing import Any, List
 import pytest
 
 from src.ai.advisor import GeradorParecerAnalitico
-from src.ai.categorizer import CategorizadorProdutos
-from src.ai.gemini_client import GeminiResilientError, executar_interacao_com_resiliencia
+from src.ai.categorizer import CategorizadorProdutos, higienizar_descricao_para_llm
+from src.ai.gemini_client import (
+    GeminiResilientError,
+    executar_interacao_com_resiliencia,
+    extrair_json_resposta,
+    sanitizar_texto_erro,
+)
 from src.database.db import DatabaseManager
 from src.models.schemas import ItemExtraido, NotaExtraida, ResumoAgregadoIA
 
@@ -249,3 +254,77 @@ def test_erro_autenticacao_falha_rapido_sem_retries() -> None:
 
     assert len(chamadas) == 1
     assert "GEMINI_API_KEY" in str(exc_info.value)
+
+
+def test_pareamento_tolerante_por_item_id_com_variacoes_e_markdown_json(tmp_path: Path) -> None:
+    """Mesmo se a LLM alterar acento/caixa/espaços ou envolver o JSON em ```json, pareia via item_id."""
+    desc_estranha = "  MACARRÃO\tINSTANT.\nCOREANO   " + ("X" * 160)
+    prompt_capturado: List[str] = []
+
+    class _Interactions:
+        def create(self, **kwargs: Any) -> Any:
+            prompt_capturado.append(kwargs["input"])
+            payload = {
+                "itens": [
+                    {
+                        "item_id": 1,
+                        "descricao_original": "macarrao instant coreano modificado pela ia",
+                        "nome_limpo": "Macarrão Instantâneo Coreano",
+                        "categoria_macro": "alimentacao",  # sem acento e minúsculo -> normalizado!
+                        "subcategoria": "Ultraprocessados",
+                        "saude_financeira": "3",  # string numérica -> int 3!
+                        "saude_biologica": "3",
+                    }
+                ]
+            }
+            return SimpleNamespace(
+                output_text=f"```json\n{json.dumps(payload, ensure_ascii=False)}\n```",
+                usage=SimpleNamespace(total_input_tokens=80, total_output_tokens=50, total_tokens=130),
+            )
+
+    db = DatabaseManager(tmp_path / "pareamento_id.db")
+    cat = CategorizadorProdutos(
+        db=db,
+        api_key="AIzaSyTesteFakeKey1234567890ABCDEF",
+        model="gemini-4-hydrogen",
+        usar_mock=False,
+        genai_client=SimpleNamespace(interactions=_Interactions()),
+    )
+    nota = NotaExtraida(
+        chave_acesso="43261200000000000000650010000008881000000888",
+        estabelecimento="SUPERMERCADO REAL RS",
+        categoria_estabelecimento="Mercado",
+        data_compra="2026-12-14",
+        valor_total=14.90,
+        origem="qr_code",
+        itens=[
+            ItemExtraido(
+                descricao_bruta=desc_estranha,
+                quantidade=1,
+                unidade="UN",
+                valor_unitario=14.90,
+                valor_total=14.90,
+            )
+        ],
+    )
+
+    res = cat.processar_nota(nota)
+    assert not res.duplicada
+    itens_salvos = db.listar_itens_detalhados()
+    assert len(itens_salvos) == 1
+    assert itens_salvos[0]["nome_limpo"] == "Macarrão Instantâneo Coreano"
+    assert itens_salvos[0]["categoria_macro"] == "Alimentação"
+    assert itens_salvos[0]["saude_financeira"] == 3
+    assert itens_salvos[0]["saude_biologica"] == 3
+    # Descrição longa foi higienizada/truncada antes de enviar para a LLM
+    assert len(higienizar_descricao_para_llm(desc_estranha)) <= 120
+    assert "\t" not in prompt_capturado[0]
+
+
+def test_sanitizar_texto_erro_nunca_vaza_api_key() -> None:
+    segredo = "AIzaSySecretKeyParaTeste9876543210XYZ"
+    bruto = f"Erro 500 chamando https://api.example.com?key={segredo} com header x-goog-api-key: {segredo}"
+    sanitizado = sanitizar_texto_erro(bruto, api_key=segredo)
+    assert segredo not in sanitizado
+    assert "[REDACTED" in sanitizado
+    assert extrair_json_resposta('```json\n{"a": 1}\n```') == '{"a": 1}'

@@ -2,9 +2,21 @@
 
 from __future__ import annotations
 
+import unicodedata
 from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+_MAPA_CATEGORIA_MACRO = {
+    "alimentacao": "Alimentação",
+    "farmacia": "Farmácia",
+    "higiene & limpeza": "Higiene & Limpeza",
+    "higiene e limpeza": "Higiene & Limpeza",
+    "lazer": "Lazer",
+    "casa": "Casa",
+    "eletronicos": "Eletrônicos",
+    "outros": "Outros",
+}
 
 CategoriaMacro = Literal[
     "Alimentação",
@@ -64,10 +76,14 @@ class ItemCategorizado(BaseModel):
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
+    item_id: Optional[int] = Field(
+        default=None,
+        description="ID numérico exato do item recebido na entrada do lote, usado para pareamento seguro.",
+    )
     descricao_original: str = Field(
         ...,
         min_length=1,
-        description="Descrição bruta exata recebida na entrada, usada para associar o item no lote.",
+        description="Descrição bruta recebida na entrada do lote.",
     )
     nome_limpo: str = Field(
         ...,
@@ -95,11 +111,31 @@ class ItemCategorizado(BaseModel):
         ),
     )
 
+    @field_validator("categoria_macro", mode="before")
+    @classmethod
+    def _normalizar_categoria_macro(cls, value: object) -> object:
+        if isinstance(value, str):
+            sem_acento = "".join(
+                ch for ch in unicodedata.normalize("NFKD", value.strip()) if not unicodedata.combining(ch)
+            ).lower()
+            if sem_acento in _MAPA_CATEGORIA_MACRO:
+                return _MAPA_CATEGORIA_MACRO[sem_acento]
+        return value
+
+    @field_validator("saude_financeira", mode="before")
+    @classmethod
+    def _normalizar_saude_financeira(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value.strip())
+        return value
+
     @field_validator("saude_biologica", mode="before")
     @classmethod
     def _normalizar_na_biologico(cls, value: object) -> object:
         if value in ("", "N/A", "n/a", "null", "None"):
             return None
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value.strip())
         return value
 
 

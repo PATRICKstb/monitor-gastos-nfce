@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any, Callable, Dict, List, Sequence, Tuple
 
-from src.ai.gemini_client import executar_interacao_com_resiliencia
+from src.ai.gemini_client import executar_interacao_com_resiliencia, extrair_json_resposta
 from src.config import DEFAULT_GEMINI_FALLBACK_MODELS, DEFAULT_GEMINI_MODEL
 from src.database.db import DatabaseManager
 from src.models.schemas import ParecerAnaliticoIA, ResumoAgregadoIA
@@ -178,7 +178,7 @@ class GeradorParecerAnalitico:
             )
             usou_fallback = modelo != self.model
 
-            parecer = ParecerAnaliticoIA.model_validate_json(interaction.output_text)
+            parecer = ParecerAnaliticoIA.model_validate_json(extrair_json_resposta(interaction.output_text))
             usage = getattr(interaction, "usage", None)
             tokens_in = int(getattr(usage, "total_input_tokens", 0) or 0)
             tokens_out = int(getattr(usage, "total_output_tokens", 0) or 0)

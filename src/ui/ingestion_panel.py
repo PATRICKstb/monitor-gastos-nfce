@@ -1,16 +1,37 @@
-"""Painel lateral de ingestão de NFC-e (QR Code, câmera, URL SEFAZ-RS e notas de exemplo)."""
+"""Painel lateral de ingestão de NFC-e (QR Code, câmera, URL SEFAZ-RS, arquivo HTML/XML e exemplos)."""
 
 from __future__ import annotations
 
+import logging
+import traceback
 from typing import List
 
 import streamlit as st
 
 from src.ai.categorizer import CategorizadorProdutos, ResultadoIngestaoNota
-from src.ai.gemini_client import GeminiResilientError
+from src.ai.gemini_client import GeminiResilientError, sanitizar_texto_erro
 from src.ingestion.qr_reader import ler_qr_code_bytes
 from src.ingestion.sample_receipts import obter_mapa_notas_exemplo, obter_notas_exemplo
 from src.ingestion.sefaz_scraper import SefazScrapingError, extrair_nota_da_url, extrair_nota_de_arquivo
+
+logger = logging.getLogger(__name__)
+
+
+def _exibir_erro_categorizacao(
+    mensagem_amigavel: str,
+    exc: Exception,
+    api_key: str = "",
+) -> None:
+    """Registra traceback completo no terminal e exibe detalhes sanitizados (sem API key) na UI."""
+    logger.exception("Erro ao categorizar nota")
+    traceback.print_exc()
+
+    st.error(mensagem_amigavel)
+
+    detalhes_brutos = getattr(exc, "detalhes_tecnicos", "") or str(exc)
+    detalhes_seguros = sanitizar_texto_erro(detalhes_brutos, api_key=api_key)
+    with st.expander("Detalhes técnicos do erro", expanded=False):
+        st.code(f"{type(exc).__name__}: {detalhes_seguros}", language="text")
 
 
 def _exibir_feedback_ingestao(resultados: List[ResultadoIngestaoNota]) -> None:
@@ -70,12 +91,16 @@ def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
                         res = categorizador.processar_nota(nota)
                         _exibir_feedback_ingestao([res])
                         houve_alteracao = not res.duplicada
-                    except (SefazScrapingError, GeminiResilientError) as exc:
+                    except SefazScrapingError as exc:
                         st.error(str(exc))
-                    except Exception:
-                        st.error(
+                    except GeminiResilientError as exc:
+                        _exibir_erro_categorizacao(str(exc), exc, api_key=categorizador.api_key)
+                    except Exception as exc:
+                        _exibir_erro_categorizacao(
                             "Falha inesperada ao categorizar a nota. "
-                            "Tente novamente em instantes ou ative o Modo Demonstração (Mock)."
+                            "Tente novamente em instantes ou ative o Modo Demonstração (Mock).",
+                            exc,
+                            api_key=categorizador.api_key,
                         )
 
         ultimo_qr = st.session_state.get("ultimo_qr_lido")
@@ -106,12 +131,16 @@ def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
                         res = categorizador.processar_nota(nota)
                         _exibir_feedback_ingestao([res])
                         houve_alteracao = not res.duplicada
-                    except (SefazScrapingError, GeminiResilientError) as exc:
+                    except SefazScrapingError as exc:
                         st.error(str(exc))
-                    except Exception:
-                        st.error(
+                    except GeminiResilientError as exc:
+                        _exibir_erro_categorizacao(str(exc), exc, api_key=categorizador.api_key)
+                    except Exception as exc:
+                        _exibir_erro_categorizacao(
                             "Falha inesperada ao processar a URL. "
-                            "Tente novamente em instantes ou ative o Modo Demonstração (Mock)."
+                            "Tente novamente em instantes ou ative o Modo Demonstração (Mock).",
+                            exc,
+                            api_key=categorizador.api_key,
                         )
 
     with aba_arq:
@@ -137,12 +166,16 @@ def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
                     res = categorizador.processar_nota(nota)
                     _exibir_feedback_ingestao([res])
                     houve_alteracao = not res.duplicada
-                except (SefazScrapingError, GeminiResilientError) as exc:
+                except SefazScrapingError as exc:
                     st.error(str(exc))
-                except Exception:
-                    st.error(
+                except GeminiResilientError as exc:
+                    _exibir_erro_categorizacao(str(exc), exc, api_key=categorizador.api_key)
+                except Exception as exc:
+                    _exibir_erro_categorizacao(
                         "Falha inesperada ao importar o arquivo NFC-e. "
-                        "Verifique o formato ou ative o Modo Demonstração (Mock)."
+                        "Verifique o formato ou ative o Modo Demonstração (Mock).",
+                        exc,
+                        api_key=categorizador.api_key,
                     )
 
     with aba_ex:
@@ -154,11 +187,13 @@ def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
                     _exibir_feedback_ingestao(resultados)
                     houve_alteracao = any(not r.duplicada for r in resultados)
                 except GeminiResilientError as exc:
-                    st.error(str(exc))
-                except Exception:
-                    st.error(
+                    _exibir_erro_categorizacao(str(exc), exc, api_key=categorizador.api_key)
+                except Exception as exc:
+                    _exibir_erro_categorizacao(
                         "Falha inesperada ao processar as notas de exemplo. "
-                        "Tente novamente em instantes ou ative o Modo Demonstração (Mock)."
+                        "Tente novamente em instantes ou ative o Modo Demonstração (Mock).",
+                        exc,
+                        api_key=categorizador.api_key,
                     )
 
         mapa_exemplos = obter_mapa_notas_exemplo()
@@ -174,11 +209,13 @@ def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
                     _exibir_feedback_ingestao([res])
                     houve_alteracao = not res.duplicada
                 except GeminiResilientError as exc:
-                    st.error(str(exc))
-                except Exception:
-                    st.error(
+                    _exibir_erro_categorizacao(str(exc), exc, api_key=categorizador.api_key)
+                except Exception as exc:
+                    _exibir_erro_categorizacao(
                         "Falha inesperada ao importar a nota selecionada. "
-                        "Tente novamente em instantes ou ative o Modo Demonstração (Mock)."
+                        "Tente novamente em instantes ou ative o Modo Demonstração (Mock).",
+                        exc,
+                        api_key=categorizador.api_key,
                     )
 
     return houve_alteracao

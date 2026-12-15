@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import date
+import logging
+import traceback
 from typing import Any, Dict, List, Tuple
 
 import pandas as pd
@@ -10,7 +12,7 @@ import streamlit as st
 
 from src.ai.advisor import GeradorParecerAnalitico
 from src.ai.categorizer import CategorizadorProdutos
-from src.ai.gemini_client import GeminiResilientError, montar_fila_modelos
+from src.ai.gemini_client import GeminiResilientError, montar_fila_modelos, sanitizar_texto_erro
 from src.analytics.metrics import (
     OPCOES_PERIODO,
     ROTULOS_BIOLOGICO,
@@ -294,12 +296,26 @@ def main() -> None:
                             categorizador.processar_nota(nota_ex)
                         st.rerun()
                     except GeminiResilientError as exc:
+                        logging.getLogger(__name__).exception("Erro ao categorizar notas de exemplo")
+                        traceback.print_exc()
                         st.error(str(exc))
-                    except Exception:
+                        with st.expander("Detalhes técnicos do erro", expanded=False):
+                            st.code(
+                                f"{type(exc).__name__}: {sanitizar_texto_erro(exc.detalhes_tecnicos or str(exc), api_key=api_key_efetiva)}",
+                                language="text",
+                            )
+                    except Exception as exc:
+                        logging.getLogger(__name__).exception("Erro inesperado ao categorizar notas de exemplo")
+                        traceback.print_exc()
                         st.error(
                             "Ocorreu uma falha inesperada ao processar as notas de exemplo. "
                             "Tente novamente em instantes ou ative o Modo Demonstração (Mock) na barra lateral."
                         )
+                        with st.expander("Detalhes técnicos do erro", expanded=False):
+                            st.code(
+                                f"{type(exc).__name__}: {sanitizar_texto_erro(str(exc), api_key=api_key_efetiva)}",
+                                language="text",
+                            )
         return
 
     # 1) Base filtrada pelos controles da sidebar (Mercado vs Geral, Categorias, Datas)
@@ -639,12 +655,26 @@ def main() -> None:
                     else:
                         st.success("Parecer analítico atualizado e salvo no histórico!")
                 except GeminiResilientError as exc:
+                    logging.getLogger(__name__).exception("Erro ao gerar parecer analítico")
+                    traceback.print_exc()
                     st.error(str(exc))
-                except Exception:
+                    with st.expander("Detalhes técnicos do erro", expanded=False):
+                        st.code(
+                            f"{type(exc).__name__}: {sanitizar_texto_erro(exc.detalhes_tecnicos or str(exc), api_key=api_key_efetiva)}",
+                            language="text",
+                        )
+                except Exception as exc:
+                    logging.getLogger(__name__).exception("Erro inesperado ao gerar parecer analítico")
+                    traceback.print_exc()
                     st.error(
                         "Não foi possível gerar o parecer analítico no momento. "
                         "Tente novamente em instantes ou alterne para o Modo Demonstração (Mock)."
                     )
+                    with st.expander("Detalhes técnicos do erro", expanded=False):
+                        st.code(
+                            f"{type(exc).__name__}: {sanitizar_texto_erro(str(exc), api_key=api_key_efetiva)}",
+                            language="text",
+                        )
 
         ultimo_fb = db.obter_ultimo_feedback(recorte_efetivo_label)
         if ultimo_fb:

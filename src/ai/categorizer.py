@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from src.ai.gemini_client import executar_interacao_com_resiliencia
+from src.ai.gemini_client import executar_interacao_com_resiliencia, extrair_json_resposta
 from src.config import (
     DEFAULT_GEMINI_FALLBACK_MODELS,
     DEFAULT_GEMINI_MODEL,
@@ -21,30 +22,44 @@ from src.models.schemas import (
     NotaExtraida,
 )
 
+logger = logging.getLogger(__name__)
+
+MAX_DESCRICAO_LLM_CHARS = 120
+
 SYSTEM_PROMPT_FASE1 = """
 Você é um especialista em finanças pessoais, nutrição clínica e leitura de cupons fiscais brasileiros (NFC-e).
-Sua tarefa é normalizar e categorizar uma lista de descrições brutas de produtos de cupom fiscal.
+Sua tarefa é normalizar e categorizar uma lista de itens de cupom fiscal identificados por `item_id` e `descricao`.
 
 Regras estritas de classificação:
-1. `descricao_original`: devolva EXATAMENTE a mesma string recebida na entrada para cada item.
-2. `nome_limpo`: traduza siglas truncadas para português claro (ex: 'ARR T1 5KG TIO JOAO' -> 'Arroz Tipo 1 5kg').
-3. `categoria_macro`: escolha estritamente uma entre:
+1. `item_id`: devolva EXATAMENTE o mesmo inteiro `item_id` recebido para cada item.
+2. `descricao_original`: devolva a descrição recebida para aquele item.
+3. `nome_limpo`: traduza siglas truncadas para português claro (ex: 'ARR T1 5KG TIO JOAO' -> 'Arroz Tipo 1 5kg').
+4. `categoria_macro`: escolha estritamente uma entre:
    'Alimentação', 'Farmácia', 'Higiene & Limpeza', 'Lazer', 'Casa', 'Eletrônicos', 'Outros'.
-4. `subcategoria`: seja objetivo e padronizado (ex: 'Hortifrúti', 'Grãos Básicos', 'Proteínas',
+5. `subcategoria`: seja objetivo e padronizado (ex: 'Hortifrúti', 'Grãos Básicos', 'Proteínas',
    'Laticínios', 'Gorduras Boas', 'Ultraprocessados', 'Bebidas Alcoólicas', 'Delivery/Prontos',
    'Medicamentos', 'Preventivo/Suplementos', 'Higiene Pessoal', 'Limpeza Doméstica',
    'Iluminação/Elétrica', 'Acessórios Tech', 'Outros').
-5. `saude_financeira` (inteiro 1, 2 ou 3):
+6. `saude_financeira` (inteiro 1, 2 ou 3):
    - 1 = Essencial / bom custo-benefício (alimentos básicos, proteínas limpas, limpeza básica, medicamentos essenciais).
    - 2 = Questionável / conveniência / marca ou preço intermediário (prontos moderados, acessórios úteis não urgentes).
    - 3 = Supérfluo / desperdício / alto custo por impulso (refrigerantes, salgadinhos, doces, álcool, delivery caro).
-6. `saude_biologica` (inteiro 1, 2, 3 ou null):
+7. `saude_biologica` (inteiro 1, 2, 3 ou null):
    - 1 = Benéfico / saudável / in natura / preventivo (frutas, legumes, grãos integrais, ovos, peito de frango, azeite, vitaminas, protetor solar).
    - 2 = Neutro / moderado (arroz branco, leite integral, pães simples, medicamentos sintomáticos).
    - 3 = Prejudicial / ultraprocessado / alto açúcar, sódio ou álcool (refrigerante, biscoito recheado, salgadinho, pizza congelada, cerveja, macarrão instantâneo, fast food).
    - null = NÃO SE APLICA! Use OBRIGATORIAMENTE null para qualquer item que não seja ingerível nem de saúde biológica direta
      (ex: cabo USB, lâmpada, extensão elétrica, detergente, sabão em pó, papel higiênico).
 """.strip()
+
+
+def higienizar_descricao_para_llm(texto: str, max_chars: int = MAX_DESCRICAO_LLM_CHARS) -> str:
+    """Remove caracteres de controle/quebras de linha e trunca descrições muito longas da SEFAZ."""
+    sem_controle = re.sub(r"[\x00-\x1f\x7f]+", " ", texto or "")
+    limpo = re.sub(r"\s+", " ", sem_controle).strip()
+    if len(limpo) > max_chars:
+        limpo = limpo[:max_chars].rstrip()
+    return limpo or "ITEM SEM DESCRICAO"
 
 
 # Dicionário semântico de fallback/mock para siglas reais e demonstração offline fiel
@@ -386,14 +401,18 @@ class CategorizadorProdutos:
 
     def _chamar_gemini_lote(
         self,
-        descricoes_ineditas: Sequence[str],
+        itens_lote: Sequence[Tuple[int, str]],
     ) -> Tuple[List[ItemCategorizado], str, int, int, int]:
-        """Envia TODOS os itens inéditos da nota em uma única requisição com retry e fallback."""
+        """Envia TODOS os itens inéditos numerados por `item_id` em uma única requisição com retry e fallback."""
         client = self._obter_cliente_gemini()
-        payload_itens = json.dumps(list(descricoes_ineditas), ensure_ascii=False, indent=2)
+        payload_lista = [
+            {"item_id": item_id, "descricao": higienizar_descricao_para_llm(desc)}
+            for item_id, desc in itens_lote
+        ]
+        payload_itens = json.dumps(payload_lista, ensure_ascii=False, indent=2)
         prompt = (
             "Categorize todos os itens de cupom fiscal listados abaixo em um único JSON "
-            "seguindo estritamente o schema informado.\n\n"
+            "seguindo estritamente o schema informado. Preserve o campo `item_id` de cada item.\n\n"
             f"Itens inéditos:\n{payload_itens}"
         )
 
@@ -413,7 +432,8 @@ class CategorizadorProdutos:
             sleep_fn=self._sleep_fn,
         )
 
-        resposta = LoteCategorizacaoResponse.model_validate_json(interaction.output_text)
+        json_limpo = extrair_json_resposta(interaction.output_text)
+        resposta = LoteCategorizacaoResponse.model_validate_json(json_limpo)
 
         usage = getattr(interaction, "usage", None)
         tokens_in = int(getattr(usage, "total_input_tokens", 0) or 0)
@@ -440,7 +460,10 @@ class CategorizadorProdutos:
                 mensagem=f"Nota de '{nota.estabelecimento}' ({nota.data_compra}) já existe no banco.",
             )
 
-        descricoes_norm = [normalizar_descricao(item.descricao_bruta) for item in nota.itens]
+        descricoes_norm = [
+            normalizar_descricao(item.descricao_bruta) or f"item_{idx + 1}"
+            for idx, item in enumerate(nota.itens)
+        ]
         encontrados_cache = self.db.buscar_cache(descricoes_norm)
 
         ineditos_por_norm: Dict[str, str] = {}
@@ -462,25 +485,48 @@ class CategorizadorProdutos:
         usou_fallback = False
 
         if ineditos_por_norm:
-            lista_bruta_ineditos = list(ineditos_por_norm.values())
+            itens_numerados: List[Tuple[int, str, str]] = [
+                (idx + 1, norm, desc_bruta)
+                for idx, (norm, desc_bruta) in enumerate(ineditos_por_norm.items())
+            ]
             if self.usar_mock:
                 modo_usado = "mock"
                 modelo_usado = "mock-semantico"
-                categorizados = [categorizar_item_mock(desc) for desc in lista_bruta_ineditos]
+                categorizados = [
+                    categorizar_item_mock(desc_bruta).model_copy(update={"item_id": item_id})
+                    for item_id, _, desc_bruta in itens_numerados
+                ]
             else:
                 modo_usado = "gemini"
                 categorizados, modelo_usado, tokens_in, tokens_out, tokens_totais = self._chamar_gemini_lote(
-                    lista_bruta_ineditos
+                    [(item_id, desc_bruta) for item_id, _, desc_bruta in itens_numerados]
                 )
                 usou_fallback = modelo_usado != self.model
 
-            # Reconcilia resposta do lote com cada chave normalizada
-            mapa_resposta = {normalizar_descricao(c.descricao_original): c for c in categorizados}
+            # Reconciliação tolerante: 1) por item_id, 2) por descrição normalizada, 3) por posição (se mesmo tamanho), 4) fallback mock
+            mapa_por_id = {c.item_id: c for c in categorizados if c.item_id is not None}
+            mapa_por_norm = {
+                normalizar_descricao(c.descricao_original): c
+                for c in categorizados
+                if normalizar_descricao(c.descricao_original)
+            }
+            mesmo_tamanho = len(categorizados) == len(itens_numerados)
+
             entradas_cache: List[Tuple[str, str, ItemCategorizado]] = []
-            for norm, desc_bruta in ineditos_por_norm.items():
-                cat = mapa_resposta.get(norm)
+            for pos, (item_id, norm, desc_bruta) in enumerate(itens_numerados):
+                cat = mapa_por_id.get(item_id)
                 if cat is None:
-                    # Fallback defensivo caso a LLM altere levemente algum caractere na chave
+                    cat = mapa_por_norm.get(norm)
+                if cat is None:
+                    cat = mapa_por_norm.get(normalizar_descricao(higienizar_descricao_para_llm(desc_bruta)))
+                if cat is None and mesmo_tamanho:
+                    cat = categorizados[pos]
+                if cat is None:
+                    logger.warning(
+                        "Item inédito '%s' (id=%d) não encontrado na resposta do lote; usando fallback local.",
+                        desc_bruta,
+                        item_id,
+                    )
                     cat = categorizar_item_mock(desc_bruta)
                 novas_classificacoes[norm] = cat
                 entradas_cache.append((norm, desc_bruta, cat))

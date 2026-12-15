@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+logger = logging.getLogger(__name__)
 
 TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
 AUTH_HTTP_CODES = {401, 403}
@@ -46,6 +50,27 @@ class GeminiResilientError(RuntimeError):
     def __init__(self, mensagem_usuario: str, *, detalhes_tecnicos: str = "") -> None:
         super().__init__(mensagem_usuario)
         self.detalhes_tecnicos = detalhes_tecnicos
+
+
+def sanitizar_texto_erro(texto: str, api_key: str = "") -> str:
+    """Remove chaves de API e credenciais antes de exibir detalhes técnicos na interface ou logs."""
+    limpo = str(texto or "")
+    if api_key and api_key.strip():
+        limpo = limpo.replace(api_key.strip(), "[REDACTED_API_KEY]")
+    # Mascara padrão oficial de chaves Google AI Studio (AIza...)
+    limpo = re.sub(r"AIza[0-9A-Za-z_\-]{16,}", "[REDACTED_API_KEY]", limpo)
+    # Mascara eventuais headers/querystrings de chave
+    limpo = re.sub(r"(?i)(x-goog-api-key|api_key|key)\s*[:=]\s*['\"]?[^\s'\"&,}]+", r"\1=[REDACTED]", limpo)
+    return limpo
+
+
+def extrair_json_resposta(texto: str) -> str:
+    """Remove cercas Markdown (```json ... ```) caso o modelo devolva JSON envolvido em bloco de código."""
+    limpo = (texto or "").strip()
+    if limpo.startswith("```"):
+        limpo = re.sub(r"^```(?:json)?\s*", "", limpo, flags=re.IGNORECASE)
+        limpo = re.sub(r"\s*```$", "", limpo)
+    return limpo.strip()
 
 
 def _extrair_status_code(exc: Exception) -> Optional[int]:
@@ -147,9 +172,20 @@ def executar_interacao_com_resiliencia(
                     erros_transitorios += 1
                     if tentativa < max_retries:
                         espera = base_delay_seconds * (2 ** tentativa)
+                        logger.warning(
+                            "Erro transitório no modelo %s (tentativa %d/%d). Aguardando %.1fs antes do retry.",
+                            modelo,
+                            tentativa + 1,
+                            max_retries + 1,
+                            espera,
+                        )
                         sleep_fn(espera)
                         continue
                     # Esgotou retries para este modelo -> avança para o próximo modelo de fallback
+                    logger.warning(
+                        "Modelo %s esgotou retries após erro transitório; tentando próximo modelo de fallback.",
+                        modelo,
+                    )
                     break
 
                 # Erro não transitório específico de modelo (ex: modelo não encontrado/indisponível na conta)
