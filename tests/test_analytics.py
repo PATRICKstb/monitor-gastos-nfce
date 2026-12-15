@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 from src.analytics.metrics import (
     aplicar_cross_filters,
     calcular_metricas_dashboard,
@@ -10,6 +12,7 @@ from src.analytics.metrics import (
     extrair_valor_slot_plotly,
     filtrar_itens,
     montar_resumo_agregado,
+    resolver_intervalo_periodo,
 )
 
 
@@ -295,3 +298,125 @@ def test_cross_filtering_multiplo_and_e_intersecao_vazia() -> None:
     assert metricas_vazias["total_gasto"] == 0.0
     assert metricas_vazias["media_saude_biologica"] is None
     assert metricas_vazias["alertas"] == []
+    assert metricas_vazias["destaques_positivos"] == []
+
+
+def test_resolver_intervalo_periodo_e_filtro_por_datas() -> None:
+    ref = date(2026, 12, 14)
+    assert resolver_intervalo_periodo("Todo o período", referencia=ref) == (None, None)
+    assert resolver_intervalo_periodo("Últimos 7 dias", referencia=ref) == ("2026-12-07", "2026-12-14")
+    assert resolver_intervalo_periodo("Últimos 30 dias", referencia=ref) == ("2026-11-14", "2026-12-14")
+    assert resolver_intervalo_periodo("Este mês", referencia=ref) == ("2026-12-01", "2026-12-14")
+
+    itens = [
+        _item(
+            item_id=1,
+            data="2026-11-18",
+            nome="Arroz",
+            desc_norm="arroz",
+            cat="Alimentação",
+            subcat="Grãos Básicos",
+            vunit=25.0,
+            vtotal=25.0,
+            fin=1,
+            bio=2,
+        ),
+        _item(
+            item_id=2,
+            data="2026-12-05",
+            nome="Banana",
+            desc_norm="banana",
+            cat="Alimentação",
+            subcat="Hortifrúti",
+            vunit=8.0,
+            vtotal=8.0,
+            fin=1,
+            bio=1,
+        ),
+        _item(
+            item_id=3,
+            data="2026-12-12",
+            nome="Brócolis",
+            desc_norm="brocolis",
+            cat="Alimentação",
+            subcat="Hortifrúti",
+            vunit=7.0,
+            vtotal=7.0,
+            fin=1,
+            bio=1,
+        ),
+    ]
+
+    di_7, df_7 = resolver_intervalo_periodo("Últimos 7 dias", referencia=ref)
+    assert [i["id"] for i in filtrar_itens(itens, recorte="geral", data_inicio=di_7, data_fim=df_7)] == [3]
+
+    di_mes, df_mes = resolver_intervalo_periodo("Este mês", referencia=ref)
+    assert [i["id"] for i in filtrar_itens(itens, recorte="geral", data_inicio=di_mes, data_fim=df_mes)] == [2, 3]
+
+
+def test_destaques_positivos_e_top_acertos_deterministcos() -> None:
+    itens = [
+        _item(
+            item_id=1,
+            nome="Peito de Frango 1kg",
+            desc_norm="peito frango 1kg",
+            cat="Alimentação",
+            subcat="Proteínas",
+            vunit=24.0,
+            vtotal=48.0,
+            fin=1,
+            bio=1,
+        ),
+        _item(
+            item_id=2,
+            nome="Brócolis Ninja",
+            desc_norm="brocolis ninja",
+            cat="Alimentação",
+            subcat="Hortifrúti",
+            vunit=6.5,
+            vtotal=13.0,
+            fin=1,
+            bio=1,
+        ),
+        _item(
+            item_id=3,
+            nome="Detergente Neutro",
+            desc_norm="detergente neutro",
+            cat="Higiene & Limpeza",
+            subcat="Limpeza Doméstica",
+            vunit=3.0,
+            vtotal=9.0,
+            fin=1,
+            bio=None,
+        ),
+        _item(
+            item_id=4,
+            nome="Biscoito Recheado",
+            desc_norm="biscoito recheado",
+            cat="Alimentação",
+            subcat="Ultraprocessados",
+            vunit=5.0,
+            vtotal=5.0,
+            fin=3,
+            bio=3,
+        ),
+    ]
+
+    metricas = calcular_metricas_dashboard(itens, recorte_label="Mercado")
+    tipos_positivos = {d.tipo for d in metricas["destaques_positivos"]}
+    assert tipos_positivos == {
+        "bom_foco_essenciais",
+        "superfluos_sob_controle",
+        "boa_base_nutricional",
+        "baixo_ultraprocessados",
+    }
+    assert [a.nome_limpo for a in metricas["top_acertos_financeiros"]] == [
+        "Peito de Frango 1kg",
+        "Brócolis Ninja",
+        "Detergente Neutro",
+    ]
+    # Detergente (bio=None) não entra em top_acertos_biologicos!
+    assert [a.nome_limpo for a in metricas["top_acertos_biologicos"]] == [
+        "Peito de Frango 1kg",
+        "Brócolis Ninja",
+    ]

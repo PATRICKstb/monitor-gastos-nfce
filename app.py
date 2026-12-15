@@ -12,6 +12,7 @@ from src.ai.advisor import GeradorParecerAnalitico
 from src.ai.categorizer import CategorizadorProdutos
 from src.ai.gemini_client import GeminiResilientError, montar_fila_modelos
 from src.analytics.metrics import (
+    OPCOES_PERIODO,
     ROTULOS_BIOLOGICO,
     ROTULOS_FINANCEIRO,
     SLOTS_CROSS_FILTER,
@@ -21,6 +22,7 @@ from src.analytics.metrics import (
     extrair_valor_slot_plotly,
     filtrar_itens,
     montar_resumo_agregado,
+    resolver_intervalo_periodo,
 )
 from src.config import SUPPORTED_GEMINI_MODELS, load_settings
 from src.database.db import DatabaseManager
@@ -33,7 +35,8 @@ from src.ui.components import (
     grafico_barras_saude,
     grafico_cache_por_nota,
     grafico_evolucao_temporal,
-    renderizar_alertas,
+    renderizar_diagnostico_deterministico,
+    renderizar_tabela_ranking,
 )
 from src.ui.ingestion_panel import renderizar_painel_ingestao
 
@@ -228,21 +231,40 @@ def main() -> None:
         default=categorias_disponiveis,
     )
 
-    datas_disponiveis = sorted({i["data_compra"] for i in itens_base_recorte if i.get("data_compra")})
-    data_inicio_str = None
-    data_fim_str = None
-    if len(datas_disponiveis) >= 2:
-        d_min = date.fromisoformat(datas_disponiveis[0])
-        d_max = date.fromisoformat(datas_disponiveis[-1])
-        intervalo = st.sidebar.date_input(
-            "Período das Compras",
-            value=(d_min, d_max),
-            min_value=d_min,
-            max_value=d_max,
-        )
-        if isinstance(intervalo, tuple) and len(intervalo) == 2:
-            data_inicio_str = intervalo[0].isoformat()
-            data_fim_str = intervalo[1].isoformat()
+    datas_disponiveis = sorted({str(n["data_compra"]) for n in todas_notas if n.get("data_compra")})
+    periodo_opcao = st.sidebar.selectbox(
+        "Período de Tempo",
+        options=list(OPCOES_PERIODO),
+        index=0,
+        key="select_periodo_rapido",
+        help="Filtra globalmente KPIs, gráficos, diagnóstico determinístico, histórico e o JSON da IA (Fase 2).",
+    )
+    data_inicio_str, data_fim_str = resolver_intervalo_periodo(periodo_opcao)
+
+    if periodo_opcao == "Personalizado":
+        if datas_disponiveis:
+            d_min = date.fromisoformat(datas_disponiveis[0])
+            d_max = date.fromisoformat(datas_disponiveis[-1])
+            intervalo = st.sidebar.date_input(
+                "Intervalo Personalizado",
+                value=(d_min, d_max),
+                min_value=d_min,
+                max_value=d_max,
+                key="input_periodo_personalizado",
+            )
+            if isinstance(intervalo, tuple) and len(intervalo) == 2:
+                data_inicio_str = intervalo[0].isoformat()
+                data_fim_str = intervalo[1].isoformat()
+            elif isinstance(intervalo, tuple) and len(intervalo) == 1:
+                data_inicio_str = intervalo[0].isoformat()
+                data_fim_str = intervalo[0].isoformat()
+            elif isinstance(intervalo, date):
+                data_inicio_str = intervalo.isoformat()
+                data_fim_str = intervalo.isoformat()
+        else:
+            st.sidebar.caption("Importe ao menos uma nota para selecionar datas personalizadas.")
+    elif data_inicio_str and data_fim_str:
+        st.sidebar.caption(f"Intervalo ativo: `{data_inicio_str}` a `{data_fim_str}`")
 
     # ==========================================================================
     # CABEÇALHO PRINCIPAL
@@ -537,34 +559,50 @@ def main() -> None:
                     selection_mode="points",
                 )
 
-            st.subheader("🚨 Alertas e Anomalias (Camada Determinística — 0 Tokens)")
+            st.subheader("🧭 Diagnóstico Determinístico — Acertos & Pontos de Atenção (0 Tokens)")
             if not itens_filtrados:
-                st.info("Nenhum item na interseção atual para avaliação de anomalias.")
+                st.info("Nenhum item na interseção atual para avaliação determinística.")
             else:
-                renderizar_alertas(metricas["alertas"])
+                renderizar_diagnostico_deterministico(
+                    metricas["destaques_positivos"],
+                    metricas["alertas"],
+                )
 
-            col_of1, col_of2 = st.columns(2)
-            with col_of1:
-                st.markdown("**💸 Top Ofensores Financeiros (Nível 3 — Supérfluos)**")
-                if metricas["top_ofensores_financeiros"]:
-                    df_of_fin = pd.DataFrame([o.model_dump() for o in metricas["top_ofensores_financeiros"]])
-                    df_of_fin = df_of_fin[["nome_limpo", "subcategoria", "valor_total"]].rename(
-                        columns={"nome_limpo": "Produto", "subcategoria": "Subcategoria", "valor_total": "Gasto (R$)"}
+            aba_ofensores, aba_acertos = st.tabs(
+                [
+                    "⚠️ Pontos de Atenção (Ofensores)",
+                    "✅ Onde Você Acertou (Destaques Positivos)",
+                ]
+            )
+            with aba_ofensores:
+                col_of1, col_of2 = st.columns(2)
+                with col_of1:
+                    st.markdown("**💸 Top Ofensores Financeiros (Nível 3 — Supérfluos)**")
+                    renderizar_tabela_ranking(
+                        metricas["top_ofensores_financeiros"],
+                        mensagem_vazio="Nenhum item supérfluo (Nível 3) neste recorte.",
                     )
-                    st.dataframe(df_of_fin, width="stretch", hide_index=True)
-                else:
-                    st.caption("Nenhum item supérfluo (Nível 3) neste recorte.")
+                with col_of2:
+                    st.markdown("**🍔 Top Ofensores Biológicos (Nível 3 — Prejudiciais)**")
+                    renderizar_tabela_ranking(
+                        metricas["top_ofensores_biologicos"],
+                        mensagem_vazio="Nenhum item prejudicial (Nível 3) neste recorte.",
+                    )
 
-            with col_of2:
-                st.markdown("**🍔 Top Ofensores Biológicos (Nível 3 — Prejudiciais)**")
-                if metricas["top_ofensores_biologicos"]:
-                    df_of_bio = pd.DataFrame([o.model_dump() for o in metricas["top_ofensores_biologicos"]])
-                    df_of_bio = df_of_bio[["nome_limpo", "subcategoria", "valor_total"]].rename(
-                        columns={"nome_limpo": "Produto", "subcategoria": "Subcategoria", "valor_total": "Gasto (R$)"}
+            with aba_acertos:
+                col_ac1, col_ac2 = st.columns(2)
+                with col_ac1:
+                    st.markdown("**💰 Top Acertos Financeiros (Nível 1 — Essenciais)**")
+                    renderizar_tabela_ranking(
+                        metricas["top_acertos_financeiros"],
+                        mensagem_vazio="Nenhum item essencial (Nível 1) encontrado no recorte atual.",
                     )
-                    st.dataframe(df_of_bio, width="stretch", hide_index=True)
-                else:
-                    st.caption("Nenhum item prejudicial (Nível 3) neste recorte.")
+                with col_ac2:
+                    st.markdown("**🥗 Top Acertos Biológicos (Nível 1 — Benéficos)**")
+                    renderizar_tabela_ranking(
+                        metricas["top_acertos_biologicos"],
+                        mensagem_vazio="Nenhum item benéfico (Nível 1) encontrado no recorte atual.",
+                    )
 
     # --------------------------------------------------------------------------
     # ABA 2: PARECER ANALÍTICO DA IA (FASE 2)
@@ -688,20 +726,30 @@ def main() -> None:
     # --------------------------------------------------------------------------
     with aba_historico:
         st.subheader("🧾 Notas Fiscais Importadas")
-        df_notas = pd.DataFrame(todas_notas)[
-            ["id", "data_compra", "estabelecimento", "categoria_estabelecimento", "qtd_itens", "valor_total", "origem"]
-        ].rename(
-            columns={
-                "id": "ID",
-                "data_compra": "Data",
-                "estabelecimento": "Estabelecimento",
-                "categoria_estabelecimento": "Perfil",
-                "qtd_itens": "Itens",
-                "valor_total": "Total (R$)",
-                "origem": "Origem",
-            }
-        )
-        st.dataframe(df_notas, width="stretch", hide_index=True)
+        notas_periodo = [
+            n
+            for n in todas_notas
+            if (not data_inicio_str or str(n.get("data_compra") or "") >= data_inicio_str)
+            and (not data_fim_str or str(n.get("data_compra") or "") <= data_fim_str)
+        ]
+        if notas_periodo:
+            df_notas = pd.DataFrame(notas_periodo)[
+                ["id", "data_compra", "estabelecimento", "categoria_estabelecimento", "qtd_itens", "valor_total", "origem"]
+            ].rename(
+                columns={
+                    "id": "ID",
+                    "data_compra": "Data",
+                    "estabelecimento": "Estabelecimento",
+                    "categoria_estabelecimento": "Perfil",
+                    "qtd_itens": "Itens",
+                    "valor_total": "Total (R$)",
+                    "origem": "Origem",
+                }
+            )
+            df_notas["Total (R$)"] = df_notas["Total (R$)"].apply(lambda v: formatar_brl(float(v)))
+            st.dataframe(df_notas, width="stretch", hide_index=True)
+        else:
+            st.info("Nenhuma nota fiscal encontrada no período selecionado.")
 
         col_del1, col_del2, col_del3 = st.columns([2, 1, 1.3])
         with col_del1:
@@ -761,6 +809,7 @@ def main() -> None:
                     "origem_classificacao": "Origem IA",
                 }
             )
+            df_itens["Total (R$)"] = df_itens["Total (R$)"].apply(lambda v: formatar_brl(float(v)))
             df_itens["Saúde Bio."] = df_itens["Saúde Bio."].apply(lambda v: "N/A" if pd.isna(v) else str(int(v)))
 
             if busca_item.strip():

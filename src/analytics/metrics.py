@@ -3,9 +3,18 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import date, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from src.models.schemas import AlertaAnomalia, ItemOfensor, ResumoAgregadoIA
+from src.models.schemas import AlertaAnomalia, DestaquePositivo, ItemOfensor, ResumoAgregadoIA
+
+OPCOES_PERIODO = (
+    "Todo o período",
+    "Últimos 7 dias",
+    "Últimos 30 dias",
+    "Este mês",
+    "Personalizado",
+)
 
 ROTULOS_FINANCEIRO = {
     1: "1 - Essencial",
@@ -78,6 +87,22 @@ def filtrar_itens(
 
 
 SLOTS_CROSS_FILTER = ("fin", "bio", "cat", "subcat", "data")
+
+
+def resolver_intervalo_periodo(
+    opcao: str,
+    *,
+    referencia: Optional[date] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Converte uma opção rápida de período em `(data_inicio_iso, data_fim_iso)`."""
+    ref = referencia or date.today()
+    if opcao == "Últimos 7 dias":
+        return (ref - timedelta(days=7)).isoformat(), ref.isoformat()
+    if opcao == "Últimos 30 dias":
+        return (ref - timedelta(days=30)).isoformat(), ref.isoformat()
+    if opcao == "Este mês":
+        return ref.replace(day=1).isoformat(), ref.isoformat()
+    return None, None
 
 
 def criar_cross_filters_vazios() -> Dict[str, Any]:
@@ -312,8 +337,11 @@ def calcular_metricas_dashboard(
             "distribuicao_biologica_pct": {v: 0.0 for v in ROTULOS_BIOLOGICO.values()},
             "evolucao_temporal": [],
             "alertas": [],
+            "destaques_positivos": [],
             "top_ofensores_financeiros": [],
             "top_ofensores_biologicos": [],
+            "top_acertos_financeiros": [],
+            "top_acertos_biologicos": [],
             "economia_cache": economia_cache,
         }
 
@@ -465,8 +493,70 @@ def calcular_metricas_dashboard(
 
     alertas.extend(_detectar_anomalias_preco_historico(itens))
 
-    # 6. Top itens ofensores (agregados por nome_limpo para compactação)
-    def _agrupar_ofensores(filtro_fn) -> List[ItemOfensor]:
+    # 5b. Regras positivas determinísticas (onde o usuário acertou — 0 tokens)
+    destaques_positivos: List[DestaquePositivo] = []
+
+    pct_essencial = distribuicao_financeira_pct[ROTULOS_FINANCEIRO[1]]
+    if pct_essencial >= 60.0:
+        destaques_positivos.append(
+            DestaquePositivo(
+                tipo="bom_foco_essenciais",
+                eixo="financeiro",
+                titulo=f"Ótimo foco em itens essenciais ({pct_essencial:.1f}%)",
+                descricao=(
+                    f"Itens Essenciais (Nível 1) representam R$ {dist_fin_val[1]:.2f} "
+                    f"({pct_essencial:.1f}% do total gasto), mantendo uma base financeira sólida."
+                ),
+                valor_envolvido=round(dist_fin_val[1], 2),
+            )
+        )
+
+    if pct_superfluo < 20.0:
+        destaques_positivos.append(
+            DestaquePositivo(
+                tipo="superfluos_sob_controle",
+                eixo="financeiro",
+                titulo=f"Supérfluos sob controle ({pct_superfluo:.1f}%)",
+                descricao=(
+                    f"Itens Supérfluos (Nível 3) ficaram em R$ {dist_fin_val[3]:.2f} "
+                    f"({pct_superfluo:.1f}%), abaixo do teto recomendado de 20%."
+                ),
+                valor_envolvido=round(dist_fin_val[3], 2),
+            )
+        )
+
+    if total_bio > 0:
+        pct_benefico = distribuicao_biologica_pct[ROTULOS_BIOLOGICO[1]]
+        if pct_benefico >= 50.0:
+            destaques_positivos.append(
+                DestaquePositivo(
+                    tipo="boa_base_nutricional",
+                    eixo="biologico",
+                    titulo=f"Excelente base nutritiva ({pct_benefico:.1f}%)",
+                    descricao=(
+                        f"Itens Benéficos/in natura (Nível 1) somam R$ {dist_bio_val[1]:.2f} "
+                        f"({pct_benefico:.1f}% dos itens com impacto biológico)."
+                    ),
+                    valor_envolvido=round(dist_bio_val[1], 2),
+                )
+            )
+
+        if pct_ultra_alcool < 20.0:
+            destaques_positivos.append(
+                DestaquePositivo(
+                    tipo="baixo_ultraprocessados",
+                    eixo="biologico",
+                    titulo=f"Baixo peso de ultraprocessados e álcool ({pct_ultra_alcool:.1f}%)",
+                    descricao=(
+                        f"Ultraprocessados e bebidas alcoólicas ficaram em R$ {valor_ultra_alcool:.2f} "
+                        f"({pct_ultra_alcool:.1f}% dos itens biológicos), abaixo de 20%."
+                    ),
+                    valor_envolvido=round(valor_ultra_alcool, 2),
+                )
+            )
+
+    # 6. Rankings de ofensores (Nível 3) e acertos (Nível 1) agrupados por nome_limpo
+    def _agrupar_itens_ranking(filtro_fn) -> List[ItemOfensor]:
         agrupados: Dict[str, Dict[str, Any]] = {}
         for i in itens:
             if not filtro_fn(i):
@@ -495,9 +585,13 @@ def calcular_metricas_dashboard(
             for x in ordenados
         ]
 
-    top_ofensores_financeiros = _agrupar_ofensores(lambda i: int(i["saude_financeira"]) == 3)
-    top_ofensores_biologicos = _agrupar_ofensores(
+    top_ofensores_financeiros = _agrupar_itens_ranking(lambda i: int(i["saude_financeira"]) == 3)
+    top_ofensores_biologicos = _agrupar_itens_ranking(
         lambda i: i.get("saude_biologica") is not None and int(i["saude_biologica"]) == 3
+    )
+    top_acertos_financeiros = _agrupar_itens_ranking(lambda i: int(i["saude_financeira"]) == 1)
+    top_acertos_biologicos = _agrupar_itens_ranking(
+        lambda i: i.get("saude_biologica") is not None and int(i["saude_biologica"]) == 1
     )
 
     return {
@@ -522,8 +616,11 @@ def calcular_metricas_dashboard(
         "distribuicao_biologica_pct": distribuicao_biologica_pct,
         "evolucao_temporal": evolucao_temporal,
         "alertas": alertas,
+        "destaques_positivos": destaques_positivos,
         "top_ofensores_financeiros": top_ofensores_financeiros,
         "top_ofensores_biologicos": top_ofensores_biologicos,
+        "top_acertos_financeiros": top_acertos_financeiros,
+        "top_acertos_biologicos": top_acertos_biologicos,
         "economia_cache": economia_cache,
     }
 

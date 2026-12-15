@@ -419,16 +419,51 @@ def grafico_cache_por_nota(metricas_ia: Sequence[Dict[str, Any]]) -> Optional[go
     return fig
 
 
-def renderizar_alertas(alertas: Sequence[Any]) -> None:
-    """Renderiza cartões de alertas determinísticos conforme a severidade."""
-    if not alertas:
-        st.success("Nenhuma anomalia financeira ou nutricional crítica foi detectada neste recorte.")
+def renderizar_diagnostico_deterministico(
+    destaques_positivos: Sequence[Any],
+    alertas: Sequence[Any],
+) -> None:
+    """Renderiza em duas colunas os acertos (verde) e pontos de atenção (amarelo/vermelho)."""
+    col_ok, col_warn = st.columns(2)
+
+    with col_ok:
+        st.markdown("**✅ Onde Você Acertou**")
+        if not destaques_positivos:
+            st.info("Ainda não houve metas positivas atingidas neste recorte (ex.: Essenciais ≥ 60% ou Benéficos ≥ 50%).")
+        else:
+            for d in destaques_positivos:
+                st.success(f"**{d.titulo}** — {d.descricao}")
+
+    with col_warn:
+        st.markdown("**⚠️ Pontos de Atenção**")
+        if not alertas:
+            st.success("Nenhuma anomalia financeira ou nutricional crítica foi detectada neste recorte.")
+        else:
+            for alerta in alertas:
+                if alerta.severidade == "critico":
+                    st.error(f"**{alerta.titulo}** — {alerta.descricao}")
+                elif alerta.severidade == "atencao":
+                    st.warning(f"**{alerta.titulo}** — {alerta.descricao}")
+                else:
+                    st.info(f"**{alerta.titulo}** — {alerta.descricao}")
+
+
+def renderizar_tabela_ranking(
+    itens_ranking: Sequence[Any],
+    *,
+    mensagem_vazio: str,
+) -> None:
+    """Renderiza tabela compacta de ranking com 'Gasto (R$)' formatado no padrão brasileiro."""
+    if not itens_ranking:
+        st.caption(mensagem_vazio)
         return
 
-    for alerta in alertas:
-        if alerta.severidade == "critico":
-            st.error(f"**{alerta.titulo}** — {alerta.descricao}")
-        elif alerta.severidade == "atencao":
-            st.warning(f"**{alerta.titulo}** — {alerta.descricao}")
-        else:
-            st.info(f"**{alerta.titulo}** — {alerta.descricao}")
+    linhas = [
+        {
+            "Produto": item.nome_limpo,
+            "Subcategoria": item.subcategoria,
+            "Gasto (R$)": formatar_brl(float(item.valor_total)),
+        }
+        for item in itens_ranking
+    ]
+    st.dataframe(pd.DataFrame(linhas), width="stretch", hide_index=True)

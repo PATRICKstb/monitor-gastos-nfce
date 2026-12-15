@@ -122,6 +122,16 @@ class AlertaAnomalia(BaseModel):
     valor_envolvido: Optional[float] = Field(default=None, description="Montante financeiro relacionado ao alerta (R$).")
 
 
+class DestaquePositivo(BaseModel):
+    """Acerto determinístico detectado por regras positivas Python/SQL (zero tokens)."""
+
+    tipo: str = Field(..., description="Código identificador da regra positiva.")
+    eixo: Literal["financeiro", "biologico"] = Field(..., description="Eixo avaliado (financeiro ou biologico).")
+    titulo: str = Field(..., description="Título curto do destaque positivo.")
+    descricao: str = Field(..., description="Explicação objetiva baseada nos números calculados.")
+    valor_envolvido: Optional[float] = Field(default=None, description="Montante financeiro relacionado ao destaque (R$).")
+
+
 class ItemOfensor(BaseModel):
     """Item com impacto relevante nos índices financeiro ou biológico."""
 
