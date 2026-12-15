@@ -10,7 +10,7 @@ from src.ai.categorizer import CategorizadorProdutos, ResultadoIngestaoNota
 from src.ai.gemini_client import GeminiResilientError
 from src.ingestion.qr_reader import ler_qr_code_bytes
 from src.ingestion.sample_receipts import obter_mapa_notas_exemplo, obter_notas_exemplo
-from src.ingestion.sefaz_scraper import SefazScrapingError, extrair_nota_da_url
+from src.ingestion.sefaz_scraper import SefazScrapingError, extrair_nota_da_url, extrair_nota_de_arquivo
 
 
 def _exibir_feedback_ingestao(resultados: List[ResultadoIngestaoNota]) -> None:
@@ -32,11 +32,13 @@ def _exibir_feedback_ingestao(resultados: List[ResultadoIngestaoNota]) -> None:
 
 
 def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
-    """Renderiza os 3 canais de entrada de NFC-e na sidebar. Retorna True se houve nova ingestão."""
+    """Renderiza os canais de entrada de NFC-e na sidebar. Retorna True se houve nova ingestão."""
     st.sidebar.subheader("📥 Importar Nova NFC-e")
     houve_alteracao = False
 
-    aba_qr, aba_url, aba_ex = st.sidebar.tabs(["📷 QR Code", "🔗 URL", "📦 Exemplos"])
+    aba_qr, aba_url, aba_arq, aba_ex = st.sidebar.tabs(
+        ["📷 QR Code", "🔗 URL", "📄 Arquivo", "📦 Exemplos"]
+    )
 
     with aba_qr:
         st.caption("Envie uma foto ou capture pela câmera (redimensionamento automático até 1200px).")
@@ -74,7 +76,10 @@ def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
                         )
 
     with aba_url:
-        st.caption("Plano B: cole a URL pública da consulta NFC-e (SEFAZ-RS / SVRS).")
+        st.caption(
+            "Cole a URL pública da consulta NFC-e (SEFAZ-RS / SVRS). "
+            "Se o portal pedir CAPTCHA, salve a página no navegador (Ctrl+S → .html) e envie na aba 📄 Arquivo."
+        )
         url_manual = st.text_input(
             "URL da NFC-e",
             placeholder="https://www.sefaz.rs.gov.br/NFCE/NFCE-COM.aspx?p=...",
@@ -97,6 +102,37 @@ def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
                             "Falha inesperada ao processar a URL. "
                             "Tente novamente em instantes ou ative o Modo Demonstração (Mock)."
                         )
+
+    with aba_arq:
+        st.caption(
+            "Fallback sem bloqueio da SEFAZ: envie a página salva como `.html`/`.htm` (Ctrl+S) "
+            "ou o `.xml` oficial da NFC-e."
+        )
+        arquivo_nfce = st.file_uploader(
+            "Arquivo NFC-e (.html, .htm ou .xml)",
+            type=["html", "htm", "xml"],
+            key="upload_arquivo_nfce",
+            label_visibility="collapsed",
+        )
+        if arquivo_nfce is not None and st.button(
+            "Importar Arquivo (.html / .xml)",
+            width="stretch",
+            type="primary",
+            key="btn_importar_arquivo_nfce",
+        ):
+            with st.spinner("Lendo arquivo NFC-e e categorizando itens em lote..."):
+                try:
+                    nota = extrair_nota_de_arquivo(arquivo_nfce.getvalue(), arquivo_nfce.name)
+                    res = categorizador.processar_nota(nota)
+                    _exibir_feedback_ingestao([res])
+                    houve_alteracao = not res.duplicada
+                except (SefazScrapingError, GeminiResilientError) as exc:
+                    st.error(str(exc))
+                except Exception:
+                    st.error(
+                        "Falha inesperada ao importar o arquivo NFC-e. "
+                        "Verifique o formato ou ative o Modo Demonstração (Mock)."
+                    )
 
     with aba_ex:
         st.caption("Plano B offline: carregue notas realistas para testar cache, gráficos e IA.")

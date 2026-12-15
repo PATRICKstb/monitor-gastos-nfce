@@ -24,7 +24,7 @@ CategoriaEstabelecimento = Literal[
     "Outros",
 ]
 
-OrigemNota = Literal["qr_code", "url", "exemplo"]
+OrigemNota = Literal["qr_code", "url", "arquivo_html", "arquivo_xml", "exemplo"]
 OrigemClassificacao = Literal["cache", "gemini", "mock"]
 NotaSaude = Literal[1, 2, 3]
 
