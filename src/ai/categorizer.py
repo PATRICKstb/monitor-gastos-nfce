@@ -9,11 +9,18 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from src.ai.gemini_client import executar_interacao_com_resiliencia, extrair_json_resposta
+from src.ai.gemini_client import (
+    criar_cliente_gemini,
+    executar_interacao_com_resiliencia,
+    extrair_json_resposta,
+)
 from src.config import (
     DEFAULT_GEMINI_FALLBACK_MODELS,
     DEFAULT_GEMINI_MODEL,
     ESTIMATED_TOKENS_PER_CACHED_ITEM,
+    GEMINI_BACKOFF_SECONDS,
+    GEMINI_MAX_MODELS,
+    GEMINI_MAX_RETRIES,
 )
 from src.database.db import DatabaseManager, normalizar_descricao
 from src.models.schemas import (
@@ -378,8 +385,9 @@ class CategorizadorProdutos:
         fallback_models: Sequence[str] = DEFAULT_GEMINI_FALLBACK_MODELS,
         usar_mock: bool = False,
         genai_client: Any = None,
-        max_retries: int = 2,
-        base_delay_seconds: float = 1.5,
+        max_retries: int = GEMINI_MAX_RETRIES,
+        max_models: int = GEMINI_MAX_MODELS,
+        base_delay_seconds: float = GEMINI_BACKOFF_SECONDS,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.db = db
@@ -389,14 +397,13 @@ class CategorizadorProdutos:
         self.usar_mock = usar_mock or (not self.api_key and genai_client is None)
         self._client = genai_client
         self.max_retries = max_retries
+        self.max_models = max_models
         self.base_delay_seconds = base_delay_seconds
         self._sleep_fn = sleep_fn
 
     def _obter_cliente_gemini(self) -> Any:
         if self._client is None:
-            from google import genai
-
-            self._client = genai.Client(api_key=self.api_key)
+            self._client = criar_cliente_gemini(self.api_key)
         return self._client
 
     def _chamar_gemini_lote(
@@ -428,6 +435,7 @@ class CategorizadorProdutos:
                 "schema": LoteCategorizacaoResponse.model_json_schema(),
             },
             max_retries=self.max_retries,
+            max_models=self.max_models,
             base_delay_seconds=self.base_delay_seconds,
             sleep_fn=self._sleep_fn,
         )

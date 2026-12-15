@@ -1,4 +1,4 @@
-"""Painel lateral de ingestão de NFC-e (QR Code, câmera, URL SEFAZ-RS, arquivo HTML/XML e exemplos)."""
+"""Painel lateral de ingestão de NFC-e com progresso transparente etapa por etapa (`st.status`)."""
 
 from __future__ import annotations
 
@@ -74,11 +74,18 @@ def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
 
         fonte_imagem = foto_camera if foto_camera is not None else arquivo
         if fonte_imagem is not None and st.button("Ler QR Code e Importar", width="stretch", type="primary"):
-            with st.spinner("Decodificando QR Code e consultando SEFAZ-RS..."):
+            erro_final = None
+            erro_tipo = None
+            with st.status("1/3 Decodificando QR Code...", expanded=True) as status:
+                print("[IMPORT QR] 1/3 Decodificando QR Code...", flush=True)
+                st.write("📷 **1/3** Decodificando QR Code...")
                 leitura = ler_qr_code_bytes(fonte_imagem.getvalue())
+
                 if not leitura.sucesso or not leitura.conteudo:
                     st.session_state.pop("ultimo_qr_lido", None)
-                    st.error(leitura.erro or "Falha na leitura do QR Code.")
+                    status.update(label="Falha na leitura do QR Code", state="error")
+                    erro_final = leitura.erro or "Falha na leitura do QR Code."
+                    erro_tipo = "qr"
                 else:
                     st.session_state["ultimo_qr_lido"] = {
                         "metodo": leitura.metodo,
@@ -86,22 +93,60 @@ def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
                         "dim_proc": leitura.dimensoes_processadas,
                         "url": leitura.conteudo,
                     }
+                    print(f"[IMPORT QR] QR lido via {leitura.metodo}: {leitura.conteudo}", flush=True)
+                    st.write(f"✅ QR lido via `{leitura.metodo}`.")
+
+                    status.update(label="2/3 Consultando portal da SEFAZ...", state="running")
+                    print("[IMPORT QR] 2/3 Consultando portal da SEFAZ...", flush=True)
+                    st.write("🌐 **2/3** Consultando portal da SEFAZ...")
+
                     try:
                         nota = extrair_nota_da_url(leitura.conteudo, origem="qr_code")
+                        print(
+                            f"[IMPORT QR] SEFAZ OK: {nota.estabelecimento} ({len(nota.itens)} itens)",
+                            flush=True,
+                        )
+                        st.write(f"✅ Nota obtida: **{nota.estabelecimento}** ({len(nota.itens)} itens).")
+
+                        motor_txt = "Mock" if categorizador.usar_mock else f"Gemini ({categorizador.model})"
+                        status.update(label="3/3 Categorizando itens com Gemini...", state="running")
+                        print(f"[IMPORT QR] 3/3 Categorizando {len(nota.itens)} itens com {motor_txt}...", flush=True)
+                        st.write(f"🤖 **3/3** Categorizando itens com {motor_txt}...")
+
                         res = categorizador.processar_nota(nota)
+                        print(f"[IMPORT QR] Concluído: {res.mensagem}", flush=True)
+                        status.update(label="✅ NFC-e importada com sucesso!", state="complete", expanded=False)
                         _exibir_feedback_ingestao([res])
                         houve_alteracao = not res.duplicada
                     except SefazScrapingError as exc:
-                        st.error(str(exc))
+                        print(f"[IMPORT QR] Erro SEFAZ: {exc}", flush=True)
+                        status.update(label="Erro ao consultar a SEFAZ", state="error")
+                        erro_final = exc
+                        erro_tipo = "sefaz"
                     except GeminiResilientError as exc:
-                        _exibir_erro_categorizacao(str(exc), exc, api_key=categorizador.api_key)
+                        print(f"[IMPORT QR] Erro Gemini: {exc}", flush=True)
+                        status.update(label="Erro na categorização com Gemini", state="error")
+                        erro_final = exc
+                        erro_tipo = "gemini"
                     except Exception as exc:
-                        _exibir_erro_categorizacao(
-                            "Falha inesperada ao categorizar a nota. "
-                            "Tente novamente em instantes ou ative o Modo Demonstração (Mock).",
-                            exc,
-                            api_key=categorizador.api_key,
-                        )
+                        print(f"[IMPORT QR] Erro inesperado: {type(exc).__name__}: {exc}", flush=True)
+                        status.update(label="Erro inesperado ao categorizar", state="error")
+                        erro_final = exc
+                        erro_tipo = "unexpected"
+
+            if erro_tipo == "qr":
+                st.error(str(erro_final))
+            elif erro_tipo == "sefaz":
+                st.error(str(erro_final))
+            elif erro_tipo == "gemini" and isinstance(erro_final, Exception):
+                _exibir_erro_categorizacao(str(erro_final), erro_final, api_key=categorizador.api_key)
+            elif erro_tipo == "unexpected" and isinstance(erro_final, Exception):
+                _exibir_erro_categorizacao(
+                    "Falha inesperada ao categorizar a nota. "
+                    "Tente novamente em instantes ou ative o Modo Demonstração (Mock).",
+                    erro_final,
+                    api_key=categorizador.api_key,
+                )
 
         ultimo_qr = st.session_state.get("ultimo_qr_lido")
         if ultimo_qr:
@@ -125,23 +170,46 @@ def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
             if not url_manual.strip():
                 st.warning("Cole uma URL válida antes de consultar.")
             else:
-                with st.spinner("Consultando SEFAZ-RS e categorizando itens em lote..."):
+                erro_final = None
+                erro_tipo = None
+                with st.status("1/2 Consultando portal da SEFAZ...", expanded=True) as status:
+                    print(f"[IMPORT URL] 1/2 Consultando SEFAZ: {url_manual.strip()}", flush=True)
+                    st.write("🌐 **1/2** Consultando portal da SEFAZ...")
                     try:
                         nota = extrair_nota_da_url(url_manual.strip(), origem="url")
+                        st.write(f"✅ Nota obtida: **{nota.estabelecimento}** ({len(nota.itens)} itens).")
+
+                        motor_txt = "Mock" if categorizador.usar_mock else f"Gemini ({categorizador.model})"
+                        status.update(label="2/2 Categorizando itens com Gemini...", state="running")
+                        print(f"[IMPORT URL] 2/2 Categorizando {len(nota.itens)} itens com {motor_txt}...", flush=True)
+                        st.write(f"🤖 **2/2** Categorizando itens com {motor_txt}...")
+
                         res = categorizador.processar_nota(nota)
+                        print(f"[IMPORT URL] Concluído: {res.mensagem}", flush=True)
+                        status.update(label="✅ NFC-e importada com sucesso!", state="complete", expanded=False)
                         _exibir_feedback_ingestao([res])
                         houve_alteracao = not res.duplicada
                     except SefazScrapingError as exc:
-                        st.error(str(exc))
+                        status.update(label="Erro ao consultar a SEFAZ", state="error")
+                        erro_final, erro_tipo = exc, "sefaz"
                     except GeminiResilientError as exc:
-                        _exibir_erro_categorizacao(str(exc), exc, api_key=categorizador.api_key)
+                        status.update(label="Erro na categorização com Gemini", state="error")
+                        erro_final, erro_tipo = exc, "gemini"
                     except Exception as exc:
-                        _exibir_erro_categorizacao(
-                            "Falha inesperada ao processar a URL. "
-                            "Tente novamente em instantes ou ative o Modo Demonstração (Mock).",
-                            exc,
-                            api_key=categorizador.api_key,
-                        )
+                        status.update(label="Erro inesperado ao processar URL", state="error")
+                        erro_final, erro_tipo = exc, "unexpected"
+
+                if erro_tipo == "sefaz":
+                    st.error(str(erro_final))
+                elif erro_tipo == "gemini" and isinstance(erro_final, Exception):
+                    _exibir_erro_categorizacao(str(erro_final), erro_final, api_key=categorizador.api_key)
+                elif erro_tipo == "unexpected" and isinstance(erro_final, Exception):
+                    _exibir_erro_categorizacao(
+                        "Falha inesperada ao processar a URL. "
+                        "Tente novamente em instantes ou ative o Modo Demonstração (Mock).",
+                        erro_final,
+                        api_key=categorizador.api_key,
+                    )
 
     with aba_arq:
         st.caption(
@@ -160,23 +228,46 @@ def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
             type="primary",
             key="btn_importar_arquivo_nfce",
         ):
-            with st.spinner("Lendo arquivo NFC-e e categorizando itens em lote..."):
+            erro_final = None
+            erro_tipo = None
+            with st.status("1/2 Lendo arquivo NFC-e...", expanded=True) as status:
+                print(f"[IMPORT ARQ] 1/2 Lendo arquivo: {arquivo_nfce.name}", flush=True)
+                st.write(f"📄 **1/2** Lendo arquivo `{arquivo_nfce.name}`...")
                 try:
                     nota = extrair_nota_de_arquivo(arquivo_nfce.getvalue(), arquivo_nfce.name)
+                    st.write(f"✅ Nota lida: **{nota.estabelecimento}** ({len(nota.itens)} itens).")
+
+                    motor_txt = "Mock" if categorizador.usar_mock else f"Gemini ({categorizador.model})"
+                    status.update(label="2/2 Categorizando itens com Gemini...", state="running")
+                    print(f"[IMPORT ARQ] 2/2 Categorizando {len(nota.itens)} itens com {motor_txt}...", flush=True)
+                    st.write(f"🤖 **2/2** Categorizando itens com {motor_txt}...")
+
                     res = categorizador.processar_nota(nota)
+                    print(f"[IMPORT ARQ] Concluído: {res.mensagem}", flush=True)
+                    status.update(label="✅ NFC-e importada com sucesso!", state="complete", expanded=False)
                     _exibir_feedback_ingestao([res])
                     houve_alteracao = not res.duplicada
                 except SefazScrapingError as exc:
-                    st.error(str(exc))
+                    status.update(label="Erro ao ler o arquivo NFC-e", state="error")
+                    erro_final, erro_tipo = exc, "sefaz"
                 except GeminiResilientError as exc:
-                    _exibir_erro_categorizacao(str(exc), exc, api_key=categorizador.api_key)
+                    status.update(label="Erro na categorização com Gemini", state="error")
+                    erro_final, erro_tipo = exc, "gemini"
                 except Exception as exc:
-                    _exibir_erro_categorizacao(
-                        "Falha inesperada ao importar o arquivo NFC-e. "
-                        "Verifique o formato ou ative o Modo Demonstração (Mock).",
-                        exc,
-                        api_key=categorizador.api_key,
-                    )
+                    status.update(label="Erro inesperado ao importar arquivo", state="error")
+                    erro_final, erro_tipo = exc, "unexpected"
+
+            if erro_tipo == "sefaz":
+                st.error(str(erro_final))
+            elif erro_tipo == "gemini" and isinstance(erro_final, Exception):
+                _exibir_erro_categorizacao(str(erro_final), erro_final, api_key=categorizador.api_key)
+            elif erro_tipo == "unexpected" and isinstance(erro_final, Exception):
+                _exibir_erro_categorizacao(
+                    "Falha inesperada ao importar o arquivo NFC-e. "
+                    "Verifique o formato ou ative o Modo Demonstração (Mock).",
+                    erro_final,
+                    api_key=categorizador.api_key,
+                )
 
     with aba_ex:
         st.caption("Plano B offline: carregue notas realistas para testar cache, gráficos e IA.")

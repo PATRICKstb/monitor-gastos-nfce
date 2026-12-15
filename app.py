@@ -170,8 +170,12 @@ def main() -> None:
             key="select_gemini_model",
             help="Troque o modelo sem editar o .env. Em caso de erro 503/429, os demais modelos entram automaticamente como fallback.",
         )
-        fallbacks_efetivos = [m for m in montar_fila_modelos(modelo_selecionado, (*settings.gemini_fallback_models, *SUPPORTED_GEMINI_MODELS)) if m != modelo_selecionado]
-        st.caption(f"Fallback automático: `{' → '.join(fallbacks_efetivos)}`")
+        fallbacks_efetivos = [
+            m
+            for m in montar_fila_modelos(modelo_selecionado, (*settings.gemini_fallback_models, *SUPPORTED_GEMINI_MODELS))
+            if m != modelo_selecionado
+        ][:1]
+        st.caption(f"Fallback automático (máx. 2 modelos): `{modelo_selecionado} → {' → '.join(fallbacks_efetivos)}`")
 
     if usar_mock:
         st.sidebar.markdown(

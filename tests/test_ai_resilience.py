@@ -13,6 +13,7 @@ from src.ai.advisor import GeradorParecerAnalitico
 from src.ai.categorizer import CategorizadorProdutos, higienizar_descricao_para_llm
 from src.ai.gemini_client import (
     GeminiResilientError,
+    criar_cliente_gemini,
     executar_interacao_com_resiliencia,
     extrair_json_resposta,
     sanitizar_texto_erro,
@@ -328,3 +329,37 @@ def test_sanitizar_texto_erro_nunca_vaza_api_key() -> None:
     assert segredo not in sanitizado
     assert "[REDACTED" in sanitizado
     assert extrair_json_resposta('```json\n{"a": 1}\n```') == '{"a": 1}'
+
+
+def test_cliente_gemini_tem_timeout_rigido_ms_e_sem_retries_ocultos() -> None:
+    client = criar_cliente_gemini("AIzaSyFakeKeyParaTesteTimeout1234567890", timeout_ms=18_000)
+    assert client.interactions.sdk_configuration.timeout_ms == 18_000
+    assert client.interactions.sdk_configuration.retry_config.max_retries == 0
+
+
+def test_retry_enxuto_limita_a_dois_modelos_e_um_retry() -> None:
+    chamadas: List[str] = []
+
+    class _Always503:
+        def create(self, **kwargs: Any) -> Any:
+            chamadas.append(kwargs["model"])
+            raise _FakeServiceUnavailableError(kwargs["model"])
+
+    with pytest.raises(GeminiResilientError):
+        executar_interacao_com_resiliencia(
+            client=SimpleNamespace(interactions=_Always503()),
+            modelo_principal="gemini-4-hydrogen",
+            fallback_models=("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-neon"),
+            system_instruction="sys",
+            input_text="in",
+            response_format={"type": "text"},
+            sleep_fn=lambda _: None,
+        )
+
+    # Máximo 2 modelos x (1 tentativa inicial + 1 retry) = 4 chamadas no total
+    assert chamadas == [
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+    ]

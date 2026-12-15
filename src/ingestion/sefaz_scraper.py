@@ -7,6 +7,7 @@ import re
 import ssl
 import subprocess
 import tempfile
+import time
 import unicodedata
 import xml.etree.ElementTree as ET
 from datetime import date
@@ -17,6 +18,12 @@ import httpx
 from bs4 import BeautifulSoup
 
 from src.models.schemas import CategoriaEstabelecimento, ItemExtraido, NotaExtraida, OrigemNota
+
+SEFAZ_HTTPX_TIMEOUT = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
+SEFAZ_CURL_CONNECT_TIMEOUT = 6
+SEFAZ_CURL_MAX_TIME = 10
+SEFAZ_SUBPROCESS_TIMEOUT = 12
+SEFAZ_TOTAL_BUDGET_SECONDS = 22.0
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -676,11 +683,12 @@ def _buscar_com_httpx_client(client: httpx.Client, url: str) -> Tuple[str, str]:
 def _executar_curl_unico(
     url: str,
     *,
-    timeout: int = 15,
+    connect_timeout: int = SEFAZ_CURL_CONNECT_TIMEOUT,
+    max_time: int = SEFAZ_CURL_MAX_TIME,
     referer: Optional[str] = None,
     cookie_jar: Optional[str] = None,
 ) -> str:
-    """Executa `curl` nativo sem `shell=True` apenas para URLs estritamente validadas da SEFAZ."""
+    """Executa `curl` nativo sem `shell=True`, com timeouts rígidos e `stdin=DEVNULL`."""
     if not url_permitida_para_curl(url):
         raise SefazScrapingError(
             "Fallback via curl bloqueado por segurança: domínio não reconhecido como portal oficial da SEFAZ."
@@ -690,8 +698,10 @@ def _executar_curl_unico(
         "curl",
         "-sS",
         "-L",
+        "--connect-timeout",
+        str(int(connect_timeout)),
         "--max-time",
-        str(int(timeout)),
+        str(int(max_time)),
         "--compressed",
         "-A",
         DEFAULT_HEADERS["User-Agent"],
@@ -710,9 +720,10 @@ def _executar_curl_unico(
 
     proc = subprocess.run(
         cmd,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         shell=False,
-        timeout=timeout + 5,
+        timeout=SEFAZ_SUBPROCESS_TIMEOUT,
         check=False,
     )
     if proc.returncode != 0 or not proc.stdout:
@@ -721,24 +732,37 @@ def _executar_curl_unico(
     return _decodificar_bytes_texto(proc.stdout)
 
 
-def _buscar_com_curl_fallback(url: str, *, timeout: int = 15) -> str:
-    """Fallback via `curl` nativo do SO (Schannel/OpenSSL do sistema), seguindo iframe se presente."""
+def _buscar_com_curl_fallback(url: str, *, deadline: Optional[float] = None) -> str:
+    """Fallback via `curl` nativo do SO (Schannel/OpenSSL do sistema), seguindo iframe dentro do orçamento."""
     cookie_path: Optional[str] = None
     try:
         with tempfile.NamedTemporaryFile(prefix="sefaz_cookies_", suffix=".txt", delete=False) as tf:
             cookie_path = tf.name
 
-        html = _executar_curl_unico(url, timeout=timeout, cookie_jar=cookie_path)
+        max_time_1 = SEFAZ_CURL_MAX_TIME
+        if deadline is not None:
+            restante = int(deadline - time.monotonic())
+            if restante < 2:
+                raise httpx.TimeoutException("Orçamento total de coleta da SEFAZ esgotado.")
+            max_time_1 = max(2, min(SEFAZ_CURL_MAX_TIME, restante))
+
+        html = _executar_curl_unico(url, max_time=max_time_1, cookie_jar=cookie_path)
         soup = BeautifulSoup(html, "lxml")
         if not _html_tem_tabela_itens_direta(soup):
             iframe_src = encontrar_url_iframe_sefaz(html)
             if iframe_src:
                 iframe_url = urljoin(url, iframe_src)
                 if url_permitida_para_curl(iframe_url):
+                    max_time_2 = SEFAZ_CURL_MAX_TIME
+                    if deadline is not None:
+                        restante = int(deadline - time.monotonic())
+                        if restante < 2:
+                            return html
+                        max_time_2 = max(2, min(SEFAZ_CURL_MAX_TIME, restante))
                     try:
                         html = _executar_curl_unico(
                             iframe_url,
-                            timeout=timeout,
+                            max_time=max_time_2,
                             referer=url,
                             cookie_jar=cookie_path,
                         )
@@ -756,15 +780,18 @@ def _buscar_com_curl_fallback(url: str, *, timeout: int = 15) -> str:
 def extrair_nota_da_url(
     url: str,
     origem: OrigemNota = "url",
-    timeout: int = 15,
+    timeout: Optional[httpx.Timeout | float] = None,
     http_client: Optional[httpx.Client] = None,
+    total_budget_seconds: float = SEFAZ_TOTAL_BUDGET_SECONDS,
 ) -> NotaExtraida:
-    """Consulta a URL da NFC-e com cascata resiliente: httpx padrão → SSL legado SEFAZ → curl nativo."""
+    """Consulta a URL da NFC-e com timeouts rígidos e orçamento máximo (~22s)."""
     url_limpa = (url or "").strip()
     parsed = urlparse(url_limpa)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise SefazScrapingError("URL inválida. Cole o link completo iniciado por http:// ou https://.")
 
+    httpx_timeout = SEFAZ_HTTPX_TIMEOUT if timeout is None else timeout
+    deadline = time.monotonic() + total_budget_seconds
     urls_para_tentar = _candidatas_protocolo(url_limpa)
     ultimo_erro: Optional[Exception] = None
     html_obtido: Optional[str] = None
@@ -772,58 +799,64 @@ def extrair_nota_da_url(
 
     # 1. Tentativa com httpx padrão (ou cliente injetado em testes)
     for url_alvo in urls_para_tentar:
+        if time.monotonic() >= deadline:
+            break
         client_proprio = http_client is None
         client = (
-            httpx.Client(headers=DEFAULT_HEADERS, timeout=timeout, follow_redirects=True)
+            httpx.Client(headers=DEFAULT_HEADERS, timeout=httpx_timeout, follow_redirects=True)
             if client_proprio
             else http_client
         )
         try:
+            print(f"[SEFAZ] Tentando httpx padrão: {url_alvo[:80]}...", flush=True)
             html_obtido, _ = _buscar_com_httpx_client(client, url_alvo)
             break
         except httpx.TimeoutException as exc:
             ultimo_erro = exc
+            print(f"[SEFAZ] Timeout no httpx padrão: {exc}", flush=True)
         except Exception as exc:
             ultimo_erro = exc
             if _eh_erro_conexao_ou_ssl(exc):
                 teve_reset_ou_ssl = True
+                print(f"[SEFAZ] Conexão/SSL resetada no httpx padrão: {exc}", flush=True)
             else:
                 break
         finally:
             if client_proprio:
                 client.close()
 
-    # 2. Tentativa com SSLContext legado compatível com SEFAZ (TLS 1.2 + SECLEVEL=1 + OP_LEGACY_SERVER_CONNECT)
-    if html_obtido is None and teve_reset_ou_ssl and http_client is None:
+    # 2. Tentativa única com SSLContext legado SEFAZ (prioriza https:// para não empilhar tentativas)
+    if html_obtido is None and teve_reset_ou_ssl and http_client is None and time.monotonic() < deadline:
         ssl_ctx = criar_ssl_context_sefaz()
-        for url_alvo in urls_para_tentar:
-            try:
-                with httpx.Client(
-                    headers=DEFAULT_HEADERS,
-                    timeout=timeout,
-                    follow_redirects=True,
-                    verify=ssl_ctx,
-                ) as client_legado:
-                    html_obtido, _ = _buscar_com_httpx_client(client_legado, url_alvo)
-                    break
-            except Exception as exc:
-                ultimo_erro = exc
+        url_legado = urls_para_tentar[-1]  # se veio http://, prioriza https://
+        try:
+            print(f"[SEFAZ] Tentando httpx com SSL legado (TLS 1.2): {url_legado[:80]}...", flush=True)
+            with httpx.Client(
+                headers=DEFAULT_HEADERS,
+                timeout=httpx_timeout,
+                follow_redirects=True,
+                verify=ssl_ctx,
+            ) as client_legado:
+                html_obtido, _ = _buscar_com_httpx_client(client_legado, url_legado)
+        except Exception as exc:
+            ultimo_erro = exc
+            print(f"[SEFAZ] Falha no httpx SSL legado: {exc}", flush=True)
 
-    # 3. Fallback final via `curl` nativo do SO (sem shell=True) apenas para domínios oficiais SEFAZ/Fazenda
-    if html_obtido is None and teve_reset_ou_ssl:
-        for url_alvo in urls_para_tentar:
-            if not url_permitida_para_curl(url_alvo):
-                continue
+    # 3. Fallback final via `curl` nativo do SO (sem shell=True, timeout=12s, stdin=DEVNULL)
+    if html_obtido is None and teve_reset_ou_ssl and time.monotonic() < deadline:
+        url_curl = urls_para_tentar[-1]
+        if url_permitida_para_curl(url_curl):
             try:
-                html_obtido = _buscar_com_curl_fallback(url_alvo, timeout=timeout)
-                break
+                print(f"[SEFAZ] Tentando fallback curl nativo: {url_curl[:80]}...", flush=True)
+                html_obtido = _buscar_com_curl_fallback(url_curl, deadline=deadline)
             except Exception as exc:
                 ultimo_erro = exc
+                print(f"[SEFAZ] Falha no fallback curl: {exc}", flush=True)
 
     if html_obtido is None:
-        if isinstance(ultimo_erro, httpx.TimeoutException):
+        if isinstance(ultimo_erro, httpx.TimeoutException) or time.monotonic() >= deadline:
             raise SefazScrapingError(
-                "Tempo limite esgotado ao consultar o servidor da SEFAZ. Tente novamente, "
+                "Tempo limite esgotado ao consultar o servidor da SEFAZ (~22s). Tente novamente, "
                 "abra a URL no navegador, salve como .html e envie pela aba '📄 Arquivo', ou use as notas de exemplo."
             ) from ultimo_erro
         raise SefazScrapingError(

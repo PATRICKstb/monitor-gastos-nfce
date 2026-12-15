@@ -458,7 +458,14 @@ def test_extrair_nota_da_url_tenta_https_e_fallback_curl_em_connection_reset(
     """
 
     def fake_subprocess_run(cmd, **kwargs):
-        chamadas_curl.append({"cmd": list(cmd), "shell": kwargs.get("shell")})
+        chamadas_curl.append(
+            {
+                "cmd": list(cmd),
+                "shell": kwargs.get("shell"),
+                "stdin": kwargs.get("stdin"),
+                "timeout": kwargs.get("timeout"),
+            }
+        )
         url_chamada = cmd[-1]
         if "NFCE-COM.aspx" in url_chamada:
             return SimpleNamespace(returncode=0, stdout=html_moldura.encode("utf-8"), stderr=b"")
@@ -476,9 +483,13 @@ def test_extrair_nota_da_url_tenta_https_e_fallback_curl_em_connection_reset(
     assert urls_tentadas_httpx[0].startswith("http://")
     assert urls_tentadas_httpx[1].startswith("https://")
 
-    # Confirmou fallback via curl (sem shell=True!) seguindo automaticamente o iframe
+    # Confirmou fallback via curl (sem shell=True, com stdin=DEVNULL e timeouts rígidos!) seguindo o iframe
     assert len(chamadas_curl) == 2
     assert all(c["shell"] is False for c in chamadas_curl)
+    assert all(c["stdin"] == subprocess.DEVNULL for c in chamadas_curl)
+    assert all(c["timeout"] == 12 for c in chamadas_curl)
+    assert "--connect-timeout" in chamadas_curl[0]["cmd"]
+    assert "--max-time" in chamadas_curl[0]["cmd"]
     assert "--" in chamadas_curl[0]["cmd"]
     assert "SAT-WEB-NFE-NFC_1.aspx" in chamadas_curl[1]["cmd"][-1]
 

@@ -16,17 +16,20 @@ ENV_FILE = BASE_DIR / ".env"
 load_dotenv(dotenv_path=ENV_FILE, override=False)
 
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
-DEFAULT_GEMINI_FALLBACK_MODELS: Tuple[str, ...] = (
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-4-neon",
-)
+DEFAULT_GEMINI_FALLBACK_MODELS: Tuple[str, ...] = ("gemini-3.5-flash-lite",)
 SUPPORTED_GEMINI_MODELS: Tuple[str, ...] = (
     "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-4-neon",
 )
+
+# Timeouts rígidos e retry enxuto para evitar travamentos (HttpOptions.timeout é em milissegundos no google-genai)
+GEMINI_TIMEOUT_MS = 18_000
+GEMINI_MAX_RETRIES = 1
+GEMINI_MAX_MODELS = 2
+GEMINI_BACKOFF_SECONDS = 1.5
+GEMINI_TOTAL_BUDGET_SECONDS = 30.0
 
 DEFAULT_DATABASE_RELATIVE_PATH = "data/gastos_nfce.db"
 
