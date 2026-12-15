@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
-    Gera um pacote .zip limpo do projeto preservando a pasta .git (histórico de commits)
-    e excluindo ambientes virtuais, segredos (.env), caches e bancos SQLite locais.
+    Gera um pacote .zip limpo do projeto na pasta pai, preservando a pasta .git (histórico de commits)
+    e excluindo ambientes virtuais, segredos (.env), caches, logs e bancos SQLite locais.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\gerar_zip_limpo.ps1
@@ -16,7 +16,13 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $RaizProjeto = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$DestinoZip = Join-Path $RaizProjeto $NomeArquivo
+$PastaPai = Split-Path $RaizProjeto -Parent
+
+if ([System.IO.Path]::IsPathRooted($NomeArquivo)) {
+    $DestinoZip = $NomeArquivo
+} else {
+    $DestinoZip = Join-Path $PastaPai $NomeArquivo
+}
 
 if (Test-Path $DestinoZip) {
     Remove-Item $DestinoZip -Force
@@ -107,6 +113,7 @@ finally {
     $zip.Dispose()
 }
 
+$tamanhoKB = [Math]::Round((Get-Item $DestinoZip).Length / 1KB, 1)
 $tamanhoMB = [Math]::Round((Get-Item $DestinoZip).Length / 1MB, 2)
 Write-Host "ZIP limpo gerado com sucesso: $DestinoZip" -ForegroundColor Green
-Write-Host "Arquivos empacotados (incluindo historico .git): $totalArquivos | Tamanho: $tamanhoMB MB" -ForegroundColor Cyan
+Write-Host "Arquivos empacotados (incluindo historico .git): $totalArquivos | Tamanho: $tamanhoKB KB ($tamanhoMB MB)" -ForegroundColor Cyan
