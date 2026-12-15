@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pytest
 from PIL import Image
 
@@ -18,6 +19,7 @@ from src.ingestion.qr_reader import (
 from src.ingestion.sample_receipts import obter_notas_exemplo
 from src.ingestion.sefaz_scraper import (
     SefazScrapingError,
+    extrair_nota_da_url,
     extrair_nota_de_arquivo,
     parsear_html_sefaz,
     parsear_xml_nfce,
@@ -234,6 +236,117 @@ def test_parser_xml_oficial_nfce_e_pipeline_com_cache(tmp_path: Path) -> None:
 def test_parsear_xml_malformado_lanca_erro_amigavel() -> None:
     with pytest.raises(SefazScrapingError, match="XML malformado"):
         parsear_xml_nfce("<NFe><quebrado>")
+
+
+def test_extrair_nota_da_url_segue_iframe_sefaz_mantendo_cookies_httpx() -> None:
+    requisicoes: list[httpx.Request] = []
+    chave = "43261293015006000113650010001045211000452199"
+    url_inicial = f"https://www.sefaz.rs.gov.br/NFCE/NFCE-COM.aspx?p={chave}|2|1|1|abc"
+
+    html_moldura = f"""
+    <html>
+      <body>
+        <iframe id="iframeConteudo" src="SAT-WEB-NFE-NFC_1.aspx?p={chave}"></iframe>
+      </body>
+    </html>
+    """
+    html_conteudo_iframe = f"""
+    <html>
+      <body>
+        <div>Versão XSLT: 1.10</div>
+        <div class="NFCCabecalho_SubTitulo">COMPANHIA ZAFFARI COMERCIO</div>
+        <table>
+          <tr>
+            <th>Código</th><th>Descrição</th><th>Qtde</th><th>Un</th><th>Vl Unit</th><th>Vl Total</th>
+          </tr>
+          <tr>
+            <td>001</td><td>CAFE TORRADO 500G</td><td>1,000</td><td>UN</td><td>19,90</td><td>19,90</td>
+          </tr>
+        </table>
+        <div>Valor total R$ 19,90</div>
+        <div>Data de Emissão: 14/12/2026</div>
+      </body>
+    </html>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requisicoes.append(request)
+        if "NFCE-COM.aspx" in str(request.url):
+            return httpx.Response(
+                200,
+                text=html_moldura,
+                headers={"Set-Cookie": "ASP.NET_SessionId=sessao_rs_123; Path=/"},
+            )
+        if "SAT-WEB-NFE-NFC_1.aspx" in str(request.url):
+            assert "ASP.NET_SessionId=sessao_rs_123" in request.headers.get("cookie", "")
+            assert request.headers.get("referer") == url_inicial
+            return httpx.Response(200, text=html_conteudo_iframe)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport, follow_redirects=True) as client:
+        nota = extrair_nota_da_url(url_inicial, http_client=client)
+
+    assert len(requisicoes) == 2
+    assert str(requisicoes[1].url) == f"https://www.sefaz.rs.gov.br/NFCE/SAT-WEB-NFE-NFC_1.aspx?p={chave}"
+    assert nota.estabelecimento == "COMPANHIA ZAFFARI COMERCIO"
+    assert nota.chave_acesso == chave
+    assert nota.valor_total == 19.90
+    assert len(nota.itens) == 1
+    assert nota.itens[0].descricao_bruta == "CAFE TORRADO 500G"
+
+
+def test_extrair_nota_da_url_segue_iframe_qrcode_url_absoluta() -> None:
+    url_inicial = "https://www.sefaz.rs.gov.br/NFCE/NFCE-COM.aspx?p=43261200000000000000650010000007771000000777"
+    url_iframe = "https://dfe-portal.svrs.rs.gov.br/Dfe/QrCodeNFce?p=43261200000000000000650010000007771000000777"
+
+    html_moldura = f'<html><body><iframe src="{url_iframe}"></iframe></body></html>'
+    html_svrs = """
+    <div id="u20">SUPERMERCADO ASUN</div>
+    <table id="tabResult">
+      <tr>
+        <td>
+          <span class="txtTit">LEITE INTEGRAL 1L</span>
+          <span class="Rqtd">Qtde.: 2</span>
+          <span class="RUN">UN: UN</span>
+          <span class="RvlUnit">Vl. Unit.: 4,50</span>
+        </td>
+        <td><span class="valor">9,00</span></td>
+      </tr>
+    </table>
+    <div>Emissão: 14/12/2026</div>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == url_inicial:
+            return httpx.Response(200, text=html_moldura)
+        if str(request.url) == url_iframe:
+            return httpx.Response(200, text=html_svrs)
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+        nota = extrair_nota_da_url(url_inicial, http_client=client)
+
+    assert nota.estabelecimento == "SUPERMERCADO ASUN"
+    assert nota.valor_total == 9.00
+    assert len(nota.itens) == 1
+
+
+def test_arquivo_html_moldura_iframe_orienta_sat_web_nfe_nfc() -> None:
+    html_moldura = """
+    <html>
+      <body>
+        <iframe id="iframeConteudo" src="./Consulta_files/SAT-WEB-NFE-NFC_1.html"></iframe>
+      </body>
+    </html>
+    """.encode("utf-8")
+
+    with pytest.raises(SefazScrapingError) as exc_info:
+        extrair_nota_de_arquivo(html_moldura, "Consulta.html")
+
+    msg = str(exc_info.value)
+    assert "SAT-WEB-NFE-NFC_1.html" in msg
+    assert "_files" in msg
 
 
 def test_notas_exemplo_embutidas_sao_validas() -> None:

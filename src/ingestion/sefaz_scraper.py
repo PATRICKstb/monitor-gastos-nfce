@@ -9,7 +9,7 @@ from datetime import date
 from typing import List, Optional
 from urllib.parse import urljoin, urlparse
 
-import requests
+import httpx
 from bs4 import BeautifulSoup
 
 from src.models.schemas import CategoriaEstabelecimento, ItemExtraido, NotaExtraida, OrigemNota
@@ -321,6 +321,54 @@ def _extrair_valor_total_html(soup: BeautifulSoup, texto_pagina: str, itens: Lis
     return round(sum(item.valor_total for item in itens), 2)
 
 
+def encontrar_url_iframe_sefaz(html: str) -> Optional[str]:
+    """Detecta o `<iframe id="iframeConteudo">` ou iframe da SEFAZ (`SAT-WEB-NFE-NFC` / `QrCodeNFce`)."""
+    soup = BeautifulSoup(html or "", "lxml")
+    iframes = soup.find_all("iframe", src=True)
+    if not iframes:
+        return None
+
+    ignorar_srcs = ("about:blank", "javascript:", "recaptcha", "hcaptcha", "googletagmanager", "doubleclick")
+
+    def _src_valido(tag) -> Optional[str]:
+        src = (tag.get("src") or "").strip()
+        if not src:
+            return None
+        low = src.lower()
+        if any(bad in low for bad in ignorar_srcs):
+            return None
+        return src
+
+    # 1. Prioridade máxima: id="iframeConteudo" (padrão oficial SEFAZ-RS)
+    for tag in iframes:
+        if (tag.get("id") or "").strip().lower() == "iframeconteudo":
+            src = _src_valido(tag)
+            if src:
+                return src
+
+    # 2. Prioridade secundária: src apontando para SAT-WEB-NFE-NFC / QrCodeNFce / NFC-e
+    for tag in iframes:
+        src = _src_valido(tag)
+        if src and any(k in src.lower() for k in ("sat-web-nfe-nfc", "qrcodenfce", "nfce", "danfe")):
+            return src
+
+    # 3. Fallback: se houver apenas 1 iframe válido na página-moldura
+    validos = [s for s in (_src_valido(t) for t in iframes) if s]
+    if len(validos) == 1:
+        return validos[0]
+
+    return None
+
+
+def _html_tem_tabela_itens_direta(soup: BeautifulSoup) -> bool:
+    """Verifica rapidamente se o HTML atual já contém itens extraíveis sem precisar seguir iframe."""
+    return bool(
+        _extrair_itens_layout_svrs(soup)
+        or _extrair_itens_layout_sefaz_rs_classico(soup)
+        or _extrair_itens_tabela_xslt_rs(soup)
+    )
+
+
 def parsear_html_sefaz(
     html: str,
     url_origem: Optional[str] = None,
@@ -337,12 +385,21 @@ def parsear_html_sefaz(
         itens = _extrair_itens_tabela_xslt_rs(soup)
 
     if not itens:
+        iframe_src = encontrar_url_iframe_sefaz(html)
+        if iframe_src and origem == "arquivo_html":
+            raise SefazScrapingError(
+                "Este arquivo .html contém apenas a página-moldura da SEFAZ (<iframe id='iframeConteudo'>), "
+                "sem a tabela de itens. Ao salvar a página como 'Página da Web, completa' no navegador, "
+                "abra a pasta `_files` gerada ao lado do arquivo e selecione o arquivo `SAT-WEB-NFE-NFC_1.html`."
+            )
+
         texto_lower = texto_pagina.lower()
         if any(sinal in texto_lower for sinal in ("captcha", "não sou um robô", "acesso negado", "hcaptcha", "recaptcha")):
             raise SefazScrapingError(
                 "O portal da SEFAZ exigiu verificação anti-robô (CAPTCHA) nesta consulta. "
                 "Abra a URL no seu navegador, salve a página como .html (Ctrl+S) e importe na aba "
-                "'📄 Arquivo', ou utilize as notas de exemplo embutidas."
+                "'📄 Arquivo' (usando o arquivo `SAT-WEB-NFE-NFC_1.html` da pasta `_files` se houver iframe), "
+                "ou utilize as notas de exemplo embutidas."
             )
         raise SefazScrapingError(
             "Não foi possível localizar a lista de itens no HTML da NFC-e. "
@@ -523,42 +580,54 @@ def extrair_nota_da_url(
     url: str,
     origem: OrigemNota = "url",
     timeout: int = 15,
+    http_client: Optional[httpx.Client] = None,
 ) -> NotaExtraida:
-    """Consulta a URL da NFC-e (SEFAZ-RS / SVRS), segue iframe se presente e faz o parsing."""
+    """Consulta a URL da NFC-e mantendo sessão/cookies com `httpx.Client` e segue o iframe da SEFAZ-RS."""
     url_limpa = (url or "").strip()
     parsed = urlparse(url_limpa)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise SefazScrapingError("URL inválida. Cole o link completo iniciado por http:// ou https://.")
 
-    session = requests.Session()
-    session.headers.update(DEFAULT_HEADERS)
+    client_proprio = http_client is None
+    client = (
+        httpx.Client(headers=DEFAULT_HEADERS, timeout=timeout, follow_redirects=True)
+        if client_proprio
+        else http_client
+    )
 
     try:
-        resp = session.get(url_limpa, timeout=timeout, allow_redirects=True)
-        resp.raise_for_status()
-    except requests.Timeout as exc:
-        raise SefazScrapingError(
-            "Tempo limite esgotado ao consultar o servidor da SEFAZ. Tente novamente, "
-            "salve a página como .html e envie pela aba '📄 Arquivo', ou use as notas de exemplo."
-        ) from exc
-    except requests.RequestException as exc:
-        raise SefazScrapingError(
-            f"Falha de conexão ao acessar a URL da SEFAZ ({exc}). "
-            "Salve a página no navegador (.html) e envie pela aba '📄 Arquivo' ou use as notas de exemplo."
-        ) from exc
-
-    html = resp.text
-
-    # A SEFAZ-RS frequentemente encapsula o DANFE NFC-e dentro de um <iframe id="iframeConteudo">
-    soup = BeautifulSoup(html, "lxml")
-    iframe = soup.find("iframe", src=True)
-    if iframe and "#tabResult" not in html and "NFCDetalhe_Item" not in html:
-        iframe_url = urljoin(resp.url, iframe["src"])
         try:
-            resp_iframe = session.get(iframe_url, timeout=timeout, allow_redirects=True)
-            resp_iframe.raise_for_status()
-            html = resp_iframe.text
-        except requests.RequestException:
-            pass
+            resp = client.get(url_limpa)
+            resp.raise_for_status()
+        except httpx.TimeoutException as exc:
+            raise SefazScrapingError(
+                "Tempo limite esgotado ao consultar o servidor da SEFAZ. Tente novamente, "
+                "salve a página como .html e envie pela aba '📄 Arquivo', ou use as notas de exemplo."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise SefazScrapingError(
+                f"Falha de conexão ao acessar a URL da SEFAZ ({exc}). "
+                "Salve a página no navegador (.html) e envie pela aba '📄 Arquivo' ou use as notas de exemplo."
+            ) from exc
+
+        html = resp.text
+        soup = BeautifulSoup(html, "lxml")
+
+        # Se a página retornada for apenas a moldura com <iframe id="iframeConteudo"> / SAT-WEB-NFE-NFC / QrCodeNFce,
+        # realiza automaticamente uma segunda requisição mantendo a mesma sessão/cookies (httpx.Client).
+        if not _html_tem_tabela_itens_direta(soup):
+            iframe_src = encontrar_url_iframe_sefaz(html)
+            if iframe_src:
+                iframe_url = urljoin(str(resp.url), iframe_src)
+                try:
+                    resp_iframe = client.get(iframe_url, headers={"Referer": str(resp.url)})
+                    resp_iframe.raise_for_status()
+                    html = resp_iframe.text
+                except httpx.HTTPError:
+                    # Mantém o HTML original caso a segunda requisição falhe para dar erro contextualizado
+                    pass
+    finally:
+        if client_proprio:
+            client.close()
 
     return parsear_html_sefaz(html=html, url_origem=url_limpa, origem=origem)
