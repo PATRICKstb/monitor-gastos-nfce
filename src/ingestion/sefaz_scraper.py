@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import re
+import ssl
+import subprocess
+import tempfile
 import unicodedata
 import xml.etree.ElementTree as ET
 from datetime import date
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -18,11 +22,27 @@ DEFAULT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/130.0.0.0 Safari/537.36"
+        "Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Upgrade-Insecure-Requests": "1",
+    "Cache-Control": "no-cache",
 }
+
+_SEFAZ_HOST_MARKERS = (
+    "sefaz",
+    "fazenda",
+    "svrs",
+    "nfce",
+    "nfe",
+    "receita",
+    "dfe",
+    "sefin",
+    "sefa",
+    "sef.",
+    "sat.",
+)
 
 MAX_FILE_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 
@@ -576,58 +596,239 @@ def extrair_nota_de_arquivo(conteudo_bytes: bytes, nome_arquivo: str) -> NotaExt
     )
 
 
+def criar_ssl_context_sefaz() -> ssl.SSLContext:
+    """Cria SSLContext compatível com servidores SEFAZ em Python 3.12 / OpenSSL 3.
+
+    Mantém verificação de certificado ativa, habilitando renegociação legada,
+    SECLEVEL=1 e teto TLS 1.2 para evitar resets de conexão (WinError 10054).
+    """
+    ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+    ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
+    if hasattr(ssl, "OP_LEGACY_SERVER_CONNECT"):
+        ctx.options |= ssl.OP_LEGACY_SERVER_CONNECT
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+def url_permitida_para_curl(url: str) -> bool:
+    """Valida estritamente a URL antes de acionar o fallback via `curl` nativo do SO."""
+    url_limpa = (url or "").strip()
+    if not url_limpa or url_limpa.startswith("-"):
+        return False
+    if any(ch in url_limpa for ch in ("\r", "\n", "\x00")):
+        return False
+
+    parsed = urlparse(url_limpa)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    hostname = (parsed.hostname or "").lower()
+    if not hostname or not hostname.endswith(".gov.br"):
+        return False
+    return any(marker in hostname for marker in _SEFAZ_HOST_MARKERS)
+
+
+def _eh_erro_conexao_ou_ssl(exc: Exception) -> bool:
+    if isinstance(
+        exc,
+        (
+            httpx.ConnectError,
+            httpx.ReadError,
+            httpx.RemoteProtocolError,
+            ConnectionResetError,
+            ssl.SSLError,
+            OSError,
+        ),
+    ):
+        return True
+    texto = str(exc).lower()
+    return any(k in texto for k in ("10054", "connection reset", "forcibly closed", "ssl", "eof occurred"))
+
+
+def _candidatas_protocolo(url: str) -> List[str]:
+    """Se a URL vier em `http://`, inclui também a variante `https://` como tentativa automática."""
+    if url.lower().startswith("http://"):
+        return [url, "https://" + url[7:]]
+    return [url]
+
+
+def _buscar_com_httpx_client(client: httpx.Client, url: str) -> Tuple[str, str]:
+    """Executa GET inicial e segue `<iframe id='iframeConteudo'>` na mesma sessão `httpx.Client`."""
+    resp = client.get(url)
+    resp.raise_for_status()
+    url_final = str(resp.url)
+    html = resp.text
+
+    soup = BeautifulSoup(html, "lxml")
+    if not _html_tem_tabela_itens_direta(soup):
+        iframe_src = encontrar_url_iframe_sefaz(html)
+        if iframe_src:
+            iframe_url = urljoin(url_final, iframe_src)
+            try:
+                resp_iframe = client.get(iframe_url, headers={"Referer": url_final})
+                resp_iframe.raise_for_status()
+                html = resp_iframe.text
+                url_final = str(resp_iframe.url)
+            except httpx.HTTPError:
+                pass
+    return html, url_final
+
+
+def _executar_curl_unico(
+    url: str,
+    *,
+    timeout: int = 15,
+    referer: Optional[str] = None,
+    cookie_jar: Optional[str] = None,
+) -> str:
+    """Executa `curl` nativo sem `shell=True` apenas para URLs estritamente validadas da SEFAZ."""
+    if not url_permitida_para_curl(url):
+        raise SefazScrapingError(
+            "Fallback via curl bloqueado por segurança: domínio não reconhecido como portal oficial da SEFAZ."
+        )
+
+    cmd = [
+        "curl",
+        "-sS",
+        "-L",
+        "--max-time",
+        str(int(timeout)),
+        "--compressed",
+        "-A",
+        DEFAULT_HEADERS["User-Agent"],
+        "-H",
+        f"Accept: {DEFAULT_HEADERS['Accept']}",
+        "-H",
+        f"Accept-Language: {DEFAULT_HEADERS['Accept-Language']}",
+        "-H",
+        "Upgrade-Insecure-Requests: 1",
+    ]
+    if referer and url_permitida_para_curl(referer):
+        cmd.extend(["-e", referer])
+    if cookie_jar:
+        cmd.extend(["-c", cookie_jar, "-b", cookie_jar])
+    cmd.extend(["--", url])
+
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        shell=False,
+        timeout=timeout + 5,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        stderr_txt = _decodificar_bytes_texto(proc.stderr or b"").strip()
+        raise RuntimeError(f"curl retornou código {proc.returncode}: {stderr_txt[:180]}")
+    return _decodificar_bytes_texto(proc.stdout)
+
+
+def _buscar_com_curl_fallback(url: str, *, timeout: int = 15) -> str:
+    """Fallback via `curl` nativo do SO (Schannel/OpenSSL do sistema), seguindo iframe se presente."""
+    cookie_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix="sefaz_cookies_", suffix=".txt", delete=False) as tf:
+            cookie_path = tf.name
+
+        html = _executar_curl_unico(url, timeout=timeout, cookie_jar=cookie_path)
+        soup = BeautifulSoup(html, "lxml")
+        if not _html_tem_tabela_itens_direta(soup):
+            iframe_src = encontrar_url_iframe_sefaz(html)
+            if iframe_src:
+                iframe_url = urljoin(url, iframe_src)
+                if url_permitida_para_curl(iframe_url):
+                    try:
+                        html = _executar_curl_unico(
+                            iframe_url,
+                            timeout=timeout,
+                            referer=url,
+                            cookie_jar=cookie_path,
+                        )
+                    except Exception:
+                        pass
+        return html
+    finally:
+        if cookie_path and os.path.exists(cookie_path):
+            try:
+                os.unlink(cookie_path)
+            except OSError:
+                pass
+
+
 def extrair_nota_da_url(
     url: str,
     origem: OrigemNota = "url",
     timeout: int = 15,
     http_client: Optional[httpx.Client] = None,
 ) -> NotaExtraida:
-    """Consulta a URL da NFC-e mantendo sessão/cookies com `httpx.Client` e segue o iframe da SEFAZ-RS."""
+    """Consulta a URL da NFC-e com cascata resiliente: httpx padrão → SSL legado SEFAZ → curl nativo."""
     url_limpa = (url or "").strip()
     parsed = urlparse(url_limpa)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise SefazScrapingError("URL inválida. Cole o link completo iniciado por http:// ou https://.")
 
-    client_proprio = http_client is None
-    client = (
-        httpx.Client(headers=DEFAULT_HEADERS, timeout=timeout, follow_redirects=True)
-        if client_proprio
-        else http_client
-    )
+    urls_para_tentar = _candidatas_protocolo(url_limpa)
+    ultimo_erro: Optional[Exception] = None
+    html_obtido: Optional[str] = None
+    teve_reset_ou_ssl = False
 
-    try:
+    # 1. Tentativa com httpx padrão (ou cliente injetado em testes)
+    for url_alvo in urls_para_tentar:
+        client_proprio = http_client is None
+        client = (
+            httpx.Client(headers=DEFAULT_HEADERS, timeout=timeout, follow_redirects=True)
+            if client_proprio
+            else http_client
+        )
         try:
-            resp = client.get(url_limpa)
-            resp.raise_for_status()
+            html_obtido, _ = _buscar_com_httpx_client(client, url_alvo)
+            break
         except httpx.TimeoutException as exc:
+            ultimo_erro = exc
+        except Exception as exc:
+            ultimo_erro = exc
+            if _eh_erro_conexao_ou_ssl(exc):
+                teve_reset_ou_ssl = True
+            else:
+                break
+        finally:
+            if client_proprio:
+                client.close()
+
+    # 2. Tentativa com SSLContext legado compatível com SEFAZ (TLS 1.2 + SECLEVEL=1 + OP_LEGACY_SERVER_CONNECT)
+    if html_obtido is None and teve_reset_ou_ssl and http_client is None:
+        ssl_ctx = criar_ssl_context_sefaz()
+        for url_alvo in urls_para_tentar:
+            try:
+                with httpx.Client(
+                    headers=DEFAULT_HEADERS,
+                    timeout=timeout,
+                    follow_redirects=True,
+                    verify=ssl_ctx,
+                ) as client_legado:
+                    html_obtido, _ = _buscar_com_httpx_client(client_legado, url_alvo)
+                    break
+            except Exception as exc:
+                ultimo_erro = exc
+
+    # 3. Fallback final via `curl` nativo do SO (sem shell=True) apenas para domínios oficiais SEFAZ/Fazenda
+    if html_obtido is None and teve_reset_ou_ssl:
+        for url_alvo in urls_para_tentar:
+            if not url_permitida_para_curl(url_alvo):
+                continue
+            try:
+                html_obtido = _buscar_com_curl_fallback(url_alvo, timeout=timeout)
+                break
+            except Exception as exc:
+                ultimo_erro = exc
+
+    if html_obtido is None:
+        if isinstance(ultimo_erro, httpx.TimeoutException):
             raise SefazScrapingError(
                 "Tempo limite esgotado ao consultar o servidor da SEFAZ. Tente novamente, "
-                "salve a página como .html e envie pela aba '📄 Arquivo', ou use as notas de exemplo."
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise SefazScrapingError(
-                f"Falha de conexão ao acessar a URL da SEFAZ ({exc}). "
-                "Salve a página no navegador (.html) e envie pela aba '📄 Arquivo' ou use as notas de exemplo."
-            ) from exc
+                "abra a URL no navegador, salve como .html e envie pela aba '📄 Arquivo', ou use as notas de exemplo."
+            ) from ultimo_erro
+        raise SefazScrapingError(
+            "O portal da SEFAZ encerrou ou bloqueou a conexão automática (WinError 10054 / SSL). "
+            "Clique na URL decodificada para abrir no seu navegador, salve a página (.html) e importe na aba '📄 Arquivo'."
+        ) from ultimo_erro
 
-        html = resp.text
-        soup = BeautifulSoup(html, "lxml")
-
-        # Se a página retornada for apenas a moldura com <iframe id="iframeConteudo"> / SAT-WEB-NFE-NFC / QrCodeNFce,
-        # realiza automaticamente uma segunda requisição mantendo a mesma sessão/cookies (httpx.Client).
-        if not _html_tem_tabela_itens_direta(soup):
-            iframe_src = encontrar_url_iframe_sefaz(html)
-            if iframe_src:
-                iframe_url = urljoin(str(resp.url), iframe_src)
-                try:
-                    resp_iframe = client.get(iframe_url, headers={"Referer": str(resp.url)})
-                    resp_iframe.raise_for_status()
-                    html = resp_iframe.text
-                except httpx.HTTPError:
-                    # Mantém o HTML original caso a segunda requisição falhe para dar erro contextualizado
-                    pass
-    finally:
-        if client_proprio:
-            client.close()
-
-    return parsear_html_sefaz(html=html, url_origem=url_limpa, origem=origem)
+    return parsear_html_sefaz(html=html_obtido, url_origem=url_limpa, origem=origem)

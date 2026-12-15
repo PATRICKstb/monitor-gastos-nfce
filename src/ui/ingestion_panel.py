@@ -56,12 +56,15 @@ def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
             with st.spinner("Decodificando QR Code e consultando SEFAZ-RS..."):
                 leitura = ler_qr_code_bytes(fonte_imagem.getvalue())
                 if not leitura.sucesso or not leitura.conteudo:
+                    st.session_state.pop("ultimo_qr_lido", None)
                     st.error(leitura.erro or "Falha na leitura do QR Code.")
                 else:
-                    st.caption(
-                        f"QR lido via `{leitura.metodo}` "
-                        f"({leitura.dimensoes_originais} → {leitura.dimensoes_processadas})."
-                    )
+                    st.session_state["ultimo_qr_lido"] = {
+                        "metodo": leitura.metodo,
+                        "dim_orig": leitura.dimensoes_originais,
+                        "dim_proc": leitura.dimensoes_processadas,
+                        "url": leitura.conteudo,
+                    }
                     try:
                         nota = extrair_nota_da_url(leitura.conteudo, origem="qr_code")
                         res = categorizador.processar_nota(nota)
@@ -74,6 +77,14 @@ def renderizar_painel_ingestao(categorizador: CategorizadorProdutos) -> bool:
                             "Falha inesperada ao categorizar a nota. "
                             "Tente novamente em instantes ou ative o Modo Demonstração (Mock)."
                         )
+
+        ultimo_qr = st.session_state.get("ultimo_qr_lido")
+        if ultimo_qr:
+            st.caption(
+                f"QR lido via `{ultimo_qr['metodo']}` "
+                f"({ultimo_qr['dim_orig']} → {ultimo_qr['dim_proc']})."
+            )
+            st.caption(f"🔗 URL decodificada: [Abrir consulta SEFAZ no navegador]({ultimo_qr['url']})")
 
     with aba_url:
         st.caption(

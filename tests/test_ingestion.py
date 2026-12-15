@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import httpx
@@ -13,7 +15,7 @@ from PIL import Image
 
 from src.ai.categorizer import CategorizadorProdutos
 from src.database.db import DatabaseManager
-from src.ingestion import qr_reader
+from src.ingestion import qr_reader, sefaz_scraper
 from src.ingestion.qr_reader import (
     MAX_QR_IMAGE_DIMENSION,
     MAX_UPLOAD_SIZE_BYTES,
@@ -23,10 +25,12 @@ from src.ingestion.qr_reader import (
 from src.ingestion.sample_receipts import obter_notas_exemplo
 from src.ingestion.sefaz_scraper import (
     SefazScrapingError,
+    criar_ssl_context_sefaz,
     extrair_nota_da_url,
     extrair_nota_de_arquivo,
     parsear_html_sefaz,
     parsear_xml_nfce,
+    url_permitida_para_curl,
 )
 
 
@@ -403,6 +407,106 @@ def test_arquivo_html_moldura_iframe_orienta_sat_web_nfe_nfc() -> None:
     msg = str(exc_info.value)
     assert "SAT-WEB-NFE-NFC_1.html" in msg
     assert "_files" in msg
+
+
+def test_url_permitida_para_curl_valida_dominios_sefaz_e_bloqueia_externos() -> None:
+    assert url_permitida_para_curl("https://www.sefaz.rs.gov.br/NFCE/NFCE-COM.aspx?p=123")
+    assert url_permitida_para_curl("http://nfce.fazenda.sp.gov.br/consulta")
+    assert url_permitida_para_curl("https://dfe-portal.svrs.rs.gov.br/Dfe/QrCodeNFce?p=123")
+
+    # Domínios externos, esquemas inválidos e tentativas de flag injection devem ser bloqueados
+    assert not url_permitida_para_curl("https://evil.com/sefaz.rs.gov.br")
+    assert not url_permitida_para_curl("https://google.com/search?q=nfce")
+    assert not url_permitida_para_curl("file:///etc/passwd")
+    assert not url_permitida_para_curl("-o /tmp/out.html")
+    assert not url_permitida_para_curl("https://www.sefaz.rs.gov.br/NFCE\nmalicioso")
+
+
+def test_criar_ssl_context_sefaz_usa_tls_1_2_com_verificacao() -> None:
+    import ssl
+
+    ctx = criar_ssl_context_sefaz()
+    assert ctx.maximum_version == ssl.TLSVersion.TLSv1_2
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
+
+
+def test_extrair_nota_da_url_tenta_https_e_fallback_curl_em_connection_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chave = "43261293015006000113650010001045211000452188"
+    url_http = f"http://www.sefaz.rs.gov.br/NFCE/NFCE-COM.aspx?p={chave}|2|1|1|abc"
+
+    urls_tentadas_httpx: list[str] = []
+    chamadas_curl: list[dict] = []
+
+    def handler_reset(request: httpx.Request) -> httpx.Response:
+        urls_tentadas_httpx.append(str(request.url))
+        raise ConnectionResetError("[WinError 10054] An existing connection was forcibly closed by the remote host")
+
+    html_moldura = f'<html><body><iframe id="iframeConteudo" src="SAT-WEB-NFE-NFC_1.aspx?p={chave}"></iframe></body></html>'
+    html_itens = """
+    <html><body>
+      <div>Versão XSLT: 1.10</div>
+      <div class="NFCCabecalho_SubTitulo">SUPERMERCADO ZAFFARI RS</div>
+      <table>
+        <tr><th>Código</th><th>Descrição</th><th>Qtde</th><th>Un</th><th>Vl Unit</th><th>Vl Total</th></tr>
+        <tr><td>001</td><td>BANANA PRATA KG</td><td>1,000</td><td>KG</td><td>7,50</td><td>7,50</td></tr>
+      </table>
+      <div>Valor total R$ 7,50</div>
+      <div>Data de Emissão: 14/12/2026</div>
+    </body></html>
+    """
+
+    def fake_subprocess_run(cmd, **kwargs):
+        chamadas_curl.append({"cmd": list(cmd), "shell": kwargs.get("shell")})
+        url_chamada = cmd[-1]
+        if "NFCE-COM.aspx" in url_chamada:
+            return SimpleNamespace(returncode=0, stdout=html_moldura.encode("utf-8"), stderr=b"")
+        if "SAT-WEB-NFE-NFC_1.aspx" in url_chamada:
+            return SimpleNamespace(returncode=0, stdout=html_itens.encode("utf-8"), stderr=b"")
+        return SimpleNamespace(returncode=22, stdout=b"", stderr=b"404")
+
+    monkeypatch.setattr(subprocess, "run", fake_subprocess_run)
+
+    with httpx.Client(transport=httpx.MockTransport(handler_reset), follow_redirects=True) as client:
+        nota = extrair_nota_da_url(url_http, http_client=client)
+
+    # Confirmou tentativa automática tanto em http:// quanto em https:// no httpx
+    assert len(urls_tentadas_httpx) == 2
+    assert urls_tentadas_httpx[0].startswith("http://")
+    assert urls_tentadas_httpx[1].startswith("https://")
+
+    # Confirmou fallback via curl (sem shell=True!) seguindo automaticamente o iframe
+    assert len(chamadas_curl) == 2
+    assert all(c["shell"] is False for c in chamadas_curl)
+    assert "--" in chamadas_curl[0]["cmd"]
+    assert "SAT-WEB-NFE-NFC_1.aspx" in chamadas_curl[1]["cmd"][-1]
+
+    assert nota.estabelecimento == "SUPERMERCADO ZAFFARI RS"
+    assert nota.valor_total == 7.50
+    assert nota.chave_acesso == chave
+
+
+def test_extrair_nota_da_url_nao_chama_curl_para_dominio_nao_sefaz(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    curl_chamado = False
+
+    def fake_run(*args, **kwargs):
+        nonlocal curl_chamado
+        curl_chamado = True
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    def handler_reset(request: httpx.Request) -> httpx.Response:
+        raise ConnectionResetError("[WinError 10054] reset")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    with httpx.Client(transport=httpx.MockTransport(handler_reset), follow_redirects=True) as client:
+        with pytest.raises(SefazScrapingError):
+            extrair_nota_da_url("https://exemplo-externo.com/nota", http_client=client)
+
+    assert curl_chamado is False
 
 
 def test_notas_exemplo_embutidas_sao_validas() -> None:
